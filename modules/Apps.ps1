@@ -1,0 +1,183 @@
+﻿# =====================================================================
+#  WinX - Instalación de aplicaciones con winget
+# =====================================================================
+
+function Test-WXWinget { [bool](Get-Command winget.exe -ErrorAction SilentlyContinue) }
+
+function Format-WXExitCode([int]$Code) { '0x{0:X8}' -f $Code }
+
+function Initialize-WXWinget {
+    # En un Windows recién instalado "Instalador de aplicación" (winget) puede no estar registrado aún
+    if (Test-WXWinget) { return $true }
+    Write-WXLog 'winget no está listo: registrando el Instalador de aplicación de Microsoft...' 'STEP'
+    try { Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction Stop } catch { Write-WXLog "No se pudo registrar: $($_.Exception.Message)" 'WARN' }
+    for ($i = 0; $i -lt 10 -and -not (Test-WXWinget); $i++) { Start-Sleep -Seconds 3; Update-WXEnvPath }
+    if (Test-WXWinget) { Invoke-WXNative winget.exe @('source', 'update', '--disable-interactivity') | Out-Null; Write-WXLog 'winget listo.' 'OK'; return $true }
+    Write-WXLog 'winget sigue sin estar disponible. Actualiza "Instalador de aplicación" desde Microsoft Store.' 'ERROR'
+    $false
+}
+
+function Update-WXEnvPath {
+    # Recarga PATH tras instalar algo (por ejemplo Node.js) sin reiniciar WinX
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+}
+
+function Invoke-WXNpm {
+    # Paquetes globales de npm (Id con formato "npm:paquete"). Instala Node.js LTS si falta.
+    param([string]$Package, [ValidateSet('install', 'uninstall')][string]$Action = 'install')
+    if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
+        if ($Action -eq 'uninstall') { Write-WXLog 'npm no está instalado.' 'WARN'; return }
+        Write-WXLog 'npm no está disponible: instalando Node.js LTS primero...' 'STEP'
+        Install-WXApp 'OpenJS.NodeJS.LTS'
+        Update-WXEnvPath
+        if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) { Write-WXLog 'No se encontró npm tras instalar Node.js. Reinicia WinX e inténtalo de nuevo.' 'ERROR'; return }
+    }
+    $code = Invoke-WXNative npm.cmd @($Action, '-g', $Package)
+    if ($code -eq 0) { Write-WXLog "${Package}: $(if ($Action -eq 'install') { 'instalado' } else { 'desinstalado' }) con npm." 'OK' }
+    else { Write-WXLog "npm terminó con código $code." 'WARN' }
+}
+
+function Install-WXApp {
+    param([Parameter(Mandatory)][string]$Id)
+    if ($Id -like 'npm:*') { Invoke-WXNpm $Id.Substring(4) 'install'; return }
+    # "msstore:ID" -> Microsoft Store a través de winget
+    $src = 'winget'
+    if ($Id -like 'msstore:*') { $src = 'msstore'; $Id = $Id.Substring(8) }
+    $code = Invoke-WXNative winget.exe @('install', '--id', $Id, '-e', '--source', $src, '--silent',
+        '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+    switch ($code) {
+        0           { Write-WXLog "$Id instalado." 'OK' }
+        -1978335189 { Write-WXLog "$Id ya está instalado y actualizado." 'OK' }   # 0x8A15002B
+        -1978335135 { Write-WXLog "$Id ya está instalado." 'OK' }                 # 0x8A150061
+        default     { Write-WXLog "$Id terminó con código $(Format-WXExitCode $code)." 'WARN' }
+    }
+    Repair-WXExplorer
+}
+
+function Uninstall-WXWingetApp {
+    param([Parameter(Mandatory)][string]$Id)
+    if ($Id -like 'npm:*') { Invoke-WXNpm $Id.Substring(4) 'uninstall'; return }
+    if ($Id -like 'msstore:*') { $Id = $Id.Substring(8) }
+    $code = Invoke-WXNative winget.exe @('uninstall', '--id', $Id, '-e', '--silent', '--accept-source-agreements', '--disable-interactivity')
+    if ($code -eq 0) { Write-WXLog "$Id desinstalado." 'OK' } else { Write-WXLog "$Id terminó con código $(Format-WXExitCode $code)." 'WARN' }
+    Repair-WXExplorer
+}
+
+function Get-WXInstallLocation([string]$Name) {
+    # Carpeta actual de un programa (para los instaladores que exigen --location al actualizar)
+    $n = ($Name -replace '….*$', '' -replace '\s+v?\d[\d\.]*.*$', '').Trim()
+    if (-not $n) { return $null }
+    foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        foreach ($e in @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { "$($_.DisplayName)" -like "$n*" })) {
+            $loc = "$($e.InstallLocation)".Trim('"', ' ')
+            if ($loc -and (Test-Path -LiteralPath $loc)) { return $loc }
+        }
+    }
+    $null
+}
+
+function Update-WXAllApps {
+    # Uno a uno: con "winget upgrade --all" un solo paquete problemático cancela todos los demás
+    param([string[]]$Ids)
+    Write-WXLog 'Buscando programas con versión nueva (winget)...' 'STEP'
+    $list = @(Get-WXOutdatedApps)
+    if ($Ids) { $list = @($list | Where-Object { $Ids -contains $_.XId }) }
+    if (-not $list.Count) { Write-WXLog 'Todos los programas están al día.' 'OK'; return }
+    Write-WXLog "$($list.Count) programa(s) por actualizar. Se actualizan uno a uno: si alguno falla, el resto sigue." 'STEP'
+    $ok = @(); $fail = @(); $i = 0
+    foreach ($p in $list) {
+        $i++
+        Write-WXLog ("[{0}/{1}] {2}  {3} → {4}" -f $i, $list.Count, $p.Nombre, $p.Actual, $p.Nueva) 'STEP'
+        $base = @('upgrade', '--id', $p.XId, '-e', '--silent', '--include-unknown', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+        $code = Invoke-WXNative winget.exe $base
+        if ($code -eq -1978335137) {
+            # 0x8A15005F: el instalador exige indicar la carpeta -> se usa la actual
+            $loc = Get-WXInstallLocation $p.Nombre
+            if ($loc) { Write-WXLog "   El instalador pide la carpeta de instalación: se usa la actual ($loc)." 'INFO'; $code = Invoke-WXNative winget.exe ($base + @('--location', $loc)) }
+        }
+        if ($code -eq -1978335212) {
+            # 0x8A150014: aparece en la lista pero "no encontrado" -> se indica el origen winget explícitamente
+            Write-WXLog '   winget no lo localiza por Id: se reintenta indicando el origen winget.' 'INFO'
+            $code = Invoke-WXNative winget.exe ($base + @('--source', 'winget'))
+        }
+        if ($code -eq -1978335090) {
+            # 0x8A15008E: la versión nueva usa otra tecnología de instalación -> desinstalar e instalar la nueva
+            Write-WXLog "   La versión nueva usa otro tipo de instalador: se desinstala la actual y se instala la $($p.Nueva)." 'INFO'
+            $u = Invoke-WXNative winget.exe @('uninstall', '--id', $p.XId, '-e', '--silent', '--accept-source-agreements', '--disable-interactivity')
+            if ($u -eq 0) { $code = Invoke-WXNative winget.exe @('install', '--id', $p.XId, '-e', '--source', 'winget', '--silent', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity') }
+            else { Write-WXLog "   No se pudo desinstalar la versión actual (código $(Format-WXExitCode $u)): se deja como estaba." 'WARN' }
+        }
+        Repair-WXExplorer
+        switch ($code) {
+            0           { Write-WXLog "   $($p.Nombre) actualizado a $($p.Nueva)." 'OK'; $ok += $p.Nombre }
+            -1978335189 { Write-WXLog "   $($p.Nombre): no hay una actualización aplicable a esta instalación." 'OK'; $ok += $p.Nombre }
+            default     { Write-WXLog "   $($p.Nombre): no se pudo actualizar (código $(Format-WXExitCode $code)); el motivo aparece justo encima." 'WARN'; $fail += "$($p.Nombre) ($(Format-WXExitCode $code))" }
+        }
+    }
+    if ($Global:WXSync) { $Global:WXSync.UpdSummary = $null }
+    Clear-WXInstallerLeftovers | Out-Null
+    Write-WXLog "Programas: $($ok.Count) actualizados · $($fail.Count) con problemas." $(if ($fail.Count) { 'WARN' } else { 'OK' })
+    if ($fail.Count) { Write-WXLog ("Sin actualizar: " + ($fail -join ', ') + '. Si el motivo es "tecnología de instalación diferente", desinstala ese programa e instálalo de nuevo desde Instalar.') 'WARN' }
+}
+
+function Show-WXAvailableUpgrades {
+    Invoke-WXNative winget.exe @('upgrade', '--include-unknown', '--accept-source-agreements', '--disable-interactivity') | Out-Null
+}
+
+# ---------------------------------------------------------------------
+#  Iconos oficiales del catálogo
+#  Se obtiene el icono del sitio web oficial de cada app (solo se envía el
+#  dominio al servicio de favicons) y se guarda en %ProgramData%\WinX\icons.
+#  Tras la primera descarga funciona sin conexión.
+# ---------------------------------------------------------------------
+$Global:WXIconDir = Join-Path $Global:WXDataDir 'icons'
+
+function Get-WXAppIconFile([string]$Id) {
+    $safe = $Id -replace '[^\w\.\-]', '_'
+    foreach ($ext in 'png', 'ico') {
+        $f = Join-Path $Global:WXIconDir "$safe.$ext"
+        if ((Test-Path -LiteralPath $f) -and (Get-Item -LiteralPath $f).Length -gt 100) { return $f }
+    }
+    $null
+}
+
+function Save-WXAppIcons {
+    # $Apps: @( @{ Id; Domain } ). Devuelve los Id cuyo icono se ha descargado.
+    param($Apps)
+    if (-not (Test-Path -LiteralPath $Global:WXIconDir)) { New-Item -ItemType Directory -Path $Global:WXIconDir -Force | Out-Null }
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+    foreach ($a in $Apps) {
+        if (-not $a.Domain -or (Get-WXAppIconFile $a.Id)) { continue }
+        $safe = $a.Id -replace '[^\w\.\-]', '_'
+        $sources = @(
+            @{ Url = "https://www.google.com/s2/favicons?domain_url=https://$($a.Domain)&sz=64"; Ext = 'png' }
+            @{ Url = "https://icons.duckduckgo.com/ip3/$(($a.Domain -split '/')[0]).ico"; Ext = 'ico' }
+        )
+        foreach ($s in $sources) {
+            $dest = Join-Path $Global:WXIconDir "$safe.$($s.Ext)"
+            try {
+                $r = Invoke-WebRequest -Uri $s.Url -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop
+                if ($r.StatusCode -eq 200 -and "$($r.Headers['Content-Type'])" -like 'image/*' -and $r.RawContentLength -gt 100) {
+                    [IO.File]::WriteAllBytes($dest, $r.Content)
+                    $a.Id
+                    break
+                }
+            } catch {}
+        }
+    }
+}
+
+function Get-WXWingetInstalledIds {
+    # Usa "winget export" para obtener los Id instalados sin tener que interpretar tablas de texto.
+    $tmp = Join-Path $env:TEMP ("winx_export_{0}.json" -f [guid]::NewGuid())
+    & winget.exe export -o $tmp --accept-source-agreements --disable-interactivity 2>&1 | Out-Null
+    $ids = @()
+    if (Test-Path $tmp) {
+        try {
+            $j = Get-Content $tmp -Raw -Encoding UTF8 | ConvertFrom-Json
+            $ids = @($j.Sources | ForEach-Object { $_.Packages } | ForEach-Object { $_.PackageIdentifier })
+        } catch {}
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+    $ids
+}

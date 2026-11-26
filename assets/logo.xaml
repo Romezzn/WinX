@@ -1,0 +1,26 @@
+<!-- Logo de WinX (vectorial, 64x64). Se usa en la cabecera del panel y para generar winx.ico / winx.png -->
+<Canvas xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Width="64" Height="64">
+  <!-- Hexágono exterior -->
+  <Polygon Points="32,2.5 58,17.5 58,46.5 32,61.5 6,46.5 6,17.5" StrokeThickness="3" StrokeLineJoin="Round">
+    <Polygon.Fill>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#0F2A40" Offset="0"/>
+        <GradientStop Color="#050A12" Offset="1"/>
+      </LinearGradientBrush>
+    </Polygon.Fill>
+    <Polygon.Stroke>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#67E8F9" Offset="0"/>
+        <GradientStop Color="#0EA5C6" Offset="1"/>
+      </LinearGradientBrush>
+    </Polygon.Stroke>
+  </Polygon>
+  <!-- Marco interior tipo HUD -->
+  <Polygon Points="32,9.5 52,21 52,43 32,54.5 12,43 12,21" Stroke="#1F5E80" StrokeThickness="1" Fill="Transparent"/>
+  <!-- X: dos trazos biselados -->
+  <Polygon Points="19,19 26.5,19 45,45 37.5,45" Fill="#22D3EE"/>
+  <Polygon Points="37.5,19 45,19 26.5,45 19,45" Fill="#A5F3FC"/>
+  <!-- Núcleo -->
+  <Polygon Points="32,26.5 37.5,32 32,37.5 26.5,32" Fill="#050A12" Stroke="#22D3EE" StrokeThickness="1.4"/>
+  <Ellipse Canvas.Left="30.2" Canvas.Top="30.2" Width="3.6" Height="3.6" Fill="#E0FBFF"/>
+</Canvas>

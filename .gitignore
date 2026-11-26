@@ -1,0 +1,8 @@
+# Archivos personales que NO se publican
+local/
+WinX.lnk
+
+# Generados / temporales
+*.log
+Thumbs.db
+desktop.ini

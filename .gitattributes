@@ -1,0 +1,4 @@
+# Finales de línea de Windows en todo lo que es texto (los .bat los necesitan)
+* text=auto eol=crlf
+*.ico binary
+*.png binary
