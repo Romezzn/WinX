@@ -1,4 +1,4 @@
-# WinX
+﻿# WinX
 
 Herramienta gráfica de administración para Windows 10/11 (PowerShell 5.1 + WPF), en la línea de WinUtil.
 
@@ -9,8 +9,10 @@ Herramienta gráfica de administración para Windows 10/11 (PowerShell 5.1 + WPF
 Abre **PowerShell** y pega:
 
 ```powershell
-irm https://raw.githubusercontent.com/Romezzn/WinX/main/install.ps1 | iex
+irm romezzn.github.io/WinX | iex
 ```
+
+(o la dirección completa: `irm https://raw.githubusercontent.com/Romezzn/WinX/main/install.ps1 | iex`)
 
 Pide permisos de administrador, descarga la última versión, la instala en `C:\ProgramData\WinX\app`, crea el acceso directo **WinX** en el escritorio y la abre. Volver a ejecutar la línea actualiza WinX (se conservan registros, ajustes aplicados y copias de seguridad).
 
