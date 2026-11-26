@@ -14,7 +14,7 @@ irm romezzn.github.io/WinX | iex
 
 (o la dirección completa: `irm https://raw.githubusercontent.com/Romezzn/WinX/main/install.ps1 | iex`)
 
-Pide permisos de administrador, descarga la última versión, la instala en `C:\ProgramData\WinX\app`, crea el acceso directo **WinX** en el escritorio y la abre. Volver a ejecutar la línea actualiza WinX (se conservan registros, ajustes aplicados y copias de seguridad).
+Descarga la última versión, la instala en tu carpeta de usuario (`%LOCALAPPDATA%\WinX\app`, sin necesitar administrador), crea el acceso directo **WinX** en el escritorio y la abre; WinX pide los permisos de administrador al arrancar. Todo se ejecuta dentro de la consola en la que pegas la línea: no se lanza ningún proceso con "descargar y ejecutar" en su línea de comandos. Volver a ejecutar la línea actualiza WinX (se conservan registros, ajustes aplicados y copias de seguridad).
 
 ### Desde una copia local
 
