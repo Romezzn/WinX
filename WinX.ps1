@@ -88,6 +88,7 @@ $Global:WXSync = [hashtable]::Synchronized(@{
     RestoreDone = $false
     Progress    = [hashtable]::Synchronized(@{})   # "Winget|Id" / "App|Id" -> progreso real de cada elemento
     ProgressVer = 0
+    UpdLock     = New-Object object               # una sola búsqueda de actualizaciones a la vez
 })
 
 . (Join-Path $WXRoot 'modules\Core.ps1')
@@ -2081,7 +2082,10 @@ function New-WXDataTab {
     $Script:DataTabs[$Key] = $st
 
     # Botones (el primero siempre es Actualizar)
-    $refresh = New-WXButton 'Actualizar' { Start-WXDataLoad $Script:DataTabs[$this.Tag] } 'AccentButton' -Tag $Key
+    $refresh = New-WXButton 'Actualizar' {
+        if ($this.Tag -eq 'updates') { $Global:WXSync.UpdSummary = $null }   # pulsar Actualizar siempre busca de nuevo
+        Start-WXDataLoad $Script:DataTabs[$this.Tag]
+    } 'AccentButton' -Tag $Key
     [void]$st.Bar.Children.Add($refresh)
     foreach ($b in $Buttons) {
         $btn = New-WXButton $b.Text {
@@ -3496,6 +3500,15 @@ $tabStHw = New-WXDataTab -Key 'hardware' -Header 'Hardware' -Loader 'Get-WXHardw
     )
 
 # ---------- Actualizaciones (controladores SIEMPRE oficiales) ----------
+# Lo que no se puede descargar de forma automática (el fabricante lo bloquea): se ofrece abrir su web oficial
+function Show-WXManualPages($out) {
+    $pages = @($out | Where-Object { $_ -and $_.PSObject.Properties['Url'] -and $_.Url })
+    if (-not $pages.Count) { return }
+    $list = ($pages | ForEach-Object { "  • $($_.Name)$(if ($_.PSObject.Properties['Tool'] -and $_.Tool) { ": $($_.Tool)" } else { ': descarga manual desde su web' })" }) -join "`n"
+    if (Confirm-WX ("Estos fabricantes no permiten la descarga automática; termina desde sus webs OFICIALES:`n`n$list`n`n¿Abrir esas páginas ahora?")) {
+        foreach ($p in $pages) { Start-Process $p.Url }
+    }
+}
 function Start-WXUpdateAll {
     $sum = if ($Global:WXSync.UpdSummary) { $Global:WXSync.UpdSummary } else { $null }
     $msg = "Se actualizará todo lo posible, en este orden:`n`n  1. Firmas de Microsoft Defender`n  2. Windows Update (solo sistema; NUNCA controladores)`n  3. Programas con winget`n  4. Apps de Microsoft Store`n  5. Controladores OFICIALES, instalados de forma autónoma: NVIDIA (API oficial, firma verificada), placas/portátiles ASUS (API oficial, SHA-256 verificado), Dell/Lenovo/HP (sus herramientas). Solo los fabricantes que no lo permiten (AMD, MSI, Gigabyte...) abren su web" +
@@ -3504,10 +3517,7 @@ function Start-WXUpdateAll {
     if (-not (Confirm-WX $msg)) { return }
     Start-WXJob -Title 'Actualizar todo' -Arguments @{ Restore = (Test-WXRestoreChecked) } -Action { param($A) Update-WXEverything -Restore $A.Restore } -OnComplete {
         param($out)
-        $pages = @($out | Where-Object { $_.Url })
-        if ($pages.Count -and (Confirm-WX ("Estos fabricantes no permiten la descarga automática; termina desde sus webs OFICIALES:`n`n" + (($pages | ForEach-Object { "  • $($_.Name): $($_.Tool)" }) -join "`n") + "`n`n¿Abrir esas páginas ahora?"))) {
-            foreach ($p in $pages) { Start-Process $p.Url }
-        }
+        Show-WXManualPages $out
         if ($Script:DataTabs['updates'].Loaded) { Start-WXDataLoad $Script:DataTabs['updates'] }
         Start-WXStateScore
     }
@@ -3524,7 +3534,7 @@ function Invoke-WXUpdateRow($s, $r) {
             Start-WXJob -Title "Actualizar $($r.Nombre)" -Arguments @{ Id = $r.XId } -Context @{ K = $s.Key } -Action {
                 param($A)
                 Update-WXAllApps -Ids @($A.Id)
-            } -OnComplete { param($o, $c) Start-WXDataLoad $Script:DataTabs[$c.K] }
+            } -OnComplete { param($o, $c) Show-WXManualPages $o; Start-WXDataLoad $Script:DataTabs[$c.K] }
         }
         'OfficialDriver' {
             $it = $r.XItem
@@ -3577,7 +3587,7 @@ $tabStUpd = New-WXDataTab -Key 'updates' -Header 'Actualizaciones' -Loader 'Get-
         @{ Text = 'Actualizar seleccionado'; NeedRow = $true; Action = { param($s, $r) Invoke-WXUpdateRow $s $r } },
         @{ Text = 'Solo programas'; Action = { param($s, $r)
             if (-not (Test-WXWingetOrOffer)) { return }
-            Start-WXJob -Title 'Actualizar programas' -Context @{ K = $s.Key } -Action { param($A) Update-WXAllApps } -OnComplete { param($o, $c) Start-WXDataLoad $Script:DataTabs[$c.K] } } },
+            Start-WXJob -Title 'Actualizar programas' -Context @{ K = $s.Key } -Action { param($A) Update-WXAllApps } -OnComplete { param($o, $c) Show-WXManualPages $o; Start-WXDataLoad $Script:DataTabs[$c.K] } } },
         @{ Text = 'Solo Windows'; Action = { param($s, $r) Start-WXJob -Title 'Windows Update (sistema)' -Context @{ K = $s.Key } -Action { param($A) Install-WXWindowsUpdates } -OnComplete { param($o, $c) Start-WXDataLoad $Script:DataTabs[$c.K] } } },
         @{ Text = 'Bloquear controladores de Windows Update'; Tip = 'Impide que Windows Update sustituya tus controladores oficiales por los suyos'; Action = { param($s, $r) Invoke-WXTweaks -Tweaks @(Get-WXTweaks | Where-Object { $_.Id -eq 'gpo.wu.drivers' }) -Title 'Bloquear controladores de Windows Update' } },
         @{ Text = 'Windows Update'; Action = { param($s, $r) Start-Process 'ms-settings:windowsupdate' } }

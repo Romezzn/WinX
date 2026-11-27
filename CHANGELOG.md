@@ -3,6 +3,20 @@
 Todos los cambios importantes de WinX. Las fechas son las de publicación en GitHub.
 Las copias instaladas con `irm romezzn.github.io/WinX | iex` se actualizan solas al abrirse (desde 2026-11-27).
 
+## 2026-11-27 · revisión 2
+
+### Correcciones en la actualización de programas (winget)
+- **Programas que se "actualizaban" en cada pasada** (versión instalada desconocida, p. ej. Battle.net u OpenAL) o cuya versión nueva no aplica a este equipo (p. ej. Hytale Launcher): WinX recuerda el resultado (`%ProgramData%\WinX\winget-marcas.json`) y no los vuelve a proponer hasta que salga otra versión. Así dejan de contar como "programas desactualizados" en la puntuación.
+- **"No se encontró ningún paquete" (0x8A150014) en programas que sí aparecen como desactualizados** (FFmpeg, PowerShell 7): se reintenta sin coincidencia exacta de Id y, si sigue sin encontrarlo, por el nombre del programa.
+- **Fallo del instalador (0x8A150049, MSI 1603) en programas instalados para todos los usuarios** (p. ej. PhotoCraft): se reintenta con `--scope machine`.
+- **Descargas bloqueadas por el fabricante (HTTP 403, p. ej. Intel XTU):** WinX lo explica y, al terminar, ofrece abrir la web oficial o la descarga directa de su servidor.
+
+### Rendimiento
+- **Una sola búsqueda de actualizaciones a la vez.** Tras actualizar algo, la pestaña Actualizaciones y el Resumen buscaban a la vez lo mismo (doble trabajo y líneas repetidas en la consola). Ahora la segunda petición espera a la primera y usa su resultado. El botón *Actualizar* de la pestaña sigue buscando siempre de nuevo.
+
+### Otros
+- **Aviso falso en la consola:** desaparece "No active Delivery Optimization download or upload jobs", que salía al medir el progreso de descargas que no usan Optimización de distribución.
+
 ## 2026-11-27
 
 ### Novedades

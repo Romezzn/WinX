@@ -121,7 +121,7 @@ function Invoke-WXNativeLive {
         if (-not $dl.On) { return }
         if (-not $dl.Total -and (Get-Date) -ge $dl.NextSize) {
             $dl.NextSize = (Get-Date).AddSeconds(1)
-            try { $do = @(Get-DeliveryOptimizationStatus -ErrorAction Stop | Where-Object { "$($_.SourceURL)" -eq $dl.Url -and $_.FileSize -gt 0 })[0]; if ($do) { $dl.Total = [double]$do.FileSize } } catch {}
+            try { $do = @(Get-DeliveryOptimizationStatus -ErrorAction Stop -WarningAction SilentlyContinue 3>$null | Where-Object { "$($_.SourceURL)" -eq $dl.Url -and $_.FileSize -gt 0 })[0]; if ($do) { $dl.Total = [double]$do.FileSize } } catch {}
             if (-not $dl.Total -and -not $dl.Head -and ((Get-Date) - $dl.T0).TotalSeconds -gt 2) {
                 $dl.Head = $true
                 try { $r = Invoke-WebRequest -Uri $dl.Url -Method Head -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop; $dl.Total = [double]"0$($r.Headers['Content-Length'])" } catch {}

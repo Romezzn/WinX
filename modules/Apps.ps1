@@ -87,7 +87,7 @@ function Update-WXAllApps {
     if ($Ids) { $list = @($list | Where-Object { $Ids -contains $_.XId }) }
     if (-not $list.Count) { Write-WXLog 'Todos los programas están al día.' 'OK'; return }
     Write-WXLog "$($list.Count) programa(s) por actualizar. Se actualizan uno a uno: si alguno falla, el resto sigue." 'STEP'
-    $ok = @(); $fail = @(); $i = 0
+    $ok = @(); $fail = @(); $manual = @(); $i = 0
     foreach ($p in $list) { Set-WXProgress "Winget|$($p.XId)" -Text 'En cola' -State queued }
     foreach ($p in $list) {
         $i++
@@ -102,9 +102,27 @@ function Update-WXAllApps {
             if ($loc) { Write-WXLog "   El instalador pide la carpeta de instalación: se usa la actual ($loc)." 'INFO'; $code = Invoke-WXNative winget.exe ($base + @('--location', $loc)) -ProgressKey $key }
         }
         if ($code -eq -1978335212) {
-            # 0x8A150014: aparece en la lista pero "no encontrado" -> se indica el origen winget explícitamente
-            Write-WXLog '   winget no lo localiza por Id: se reintenta indicando el origen winget.' 'INFO'
-            $code = Invoke-WXNative winget.exe ($base + @('--source', 'winget')) -ProgressKey $key
+            # 0x8A150014: aparece en "winget upgrade" pero no se encuentra por Id exacto (el programa instalado
+            # está asociado al paquete por otra vía) -> sin coincidencia exacta y, si no, por su nombre
+            $noExact = @($base | Where-Object { $_ -ne '-e' }) + @('--source', 'winget')
+            Write-WXLog '   winget no lo localiza por su Id exacto: se reintenta sin coincidencia exacta.' 'INFO'
+            $code = Invoke-WXNative winget.exe $noExact -ProgressKey $key
+            if ($code -eq -1978335212) {
+                Write-WXLog "   Se reintenta buscándolo por su nombre ($($p.Nombre))." 'INFO'
+                $code = Invoke-WXNative winget.exe @('upgrade', '--name', $p.Nombre, '-e', '--source', 'winget', '--silent', '--include-unknown', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity') -ProgressKey $key
+            }
+        }
+        if ($code -eq -1978335159) {
+            # 0x8A150049: el instalador falló. Lo más habitual: el programa está instalado para todos los
+            # usuarios y winget lo intenta solo para el actual -> se repite para todo el equipo
+            Write-WXLog '   El instalador falló: se reintenta instalándolo para todos los usuarios (--scope machine).' 'INFO'
+            $code = Invoke-WXNative winget.exe ($base + @('--scope', 'machine')) -ProgressKey $key
+        }
+        if ($code -eq -2145844845) {
+            # 0x80190193 (HTTP 403): el servidor del fabricante no permite descargas automatizadas
+            $web = Get-WXWingetHomepage $p.XId
+            Write-WXLog "   El servidor de $($p.Nombre) bloquea las descargas automáticas (403). Descárgalo desde su web oficial$(if ($web) { ": $web" } else { '.' })" 'WARN'
+            $manual += [pscustomobject]@{ Name = $p.Nombre; Url = $web }
         }
         if ($code -eq -1978335090) {
             # 0x8A15008E: la versión nueva usa otra tecnología de instalación -> desinstalar e instalar la nueva
@@ -115,16 +133,50 @@ function Update-WXAllApps {
         }
         Repair-WXExplorer
         if ($code -in 0, -1978335189) { Set-WXProgress $key 100 'Actualizado' -State ok } else { Set-WXProgress $key 100 "Error $(Format-WXExitCode $code)" -State fail }
+        # Recordar los casos que winget seguiría listando aunque no haya nada que hacer:
+        # versión instalada desconocida ya actualizada, o versión nueva que no aplica a este equipo
+        if ($code -eq 0 -and $p.Actual -match '^(Unknown|Desconocid)') { Set-WXWingetMark $p.XId $p.Nueva 'hecho' }
+        if ($code -eq -1978335189) { Set-WXWingetMark $p.XId $p.Nueva 'no aplica' }
         switch ($code) {
             0           { Write-WXLog "   $($p.Nombre) actualizado a $($p.Nueva)." 'OK'; $ok += $p.Nombre }
-            -1978335189 { Write-WXLog "   $($p.Nombre): no hay una actualización aplicable a esta instalación." 'OK'; $ok += $p.Nombre }
+            -1978335189 { Write-WXLog "   $($p.Nombre): no hay una actualización aplicable a esta instalación (no se volverá a proponer hasta que salga otra versión)." 'OK'; $ok += $p.Nombre }
             default     { Write-WXLog "   $($p.Nombre): no se pudo actualizar (código $(Format-WXExitCode $code)); el motivo aparece justo encima." 'WARN'; $fail += "$($p.Nombre) ($(Format-WXExitCode $code))" }
         }
     }
     if ($Global:WXSync) { $Global:WXSync.UpdSummary = $null }
     Clear-WXInstallerLeftovers | Out-Null
     Write-WXLog "Programas: $($ok.Count) actualizados · $($fail.Count) con problemas." $(if ($fail.Count) { 'WARN' } else { 'OK' })
-    if ($fail.Count) { Write-WXLog ("Sin actualizar: " + ($fail -join ', ') + '. Si el motivo es "tecnología de instalación diferente", desinstala ese programa e instálalo de nuevo desde Instalar.') 'WARN' }
+    if ($fail.Count) { Write-WXLog ("Sin actualizar: " + ($fail -join ', ') + '. El motivo de cada uno aparece en su apartado.') 'WARN' }
+    foreach ($m in $manual) { [pscustomobject]@{ ManualApp = $true; Name = $m.Name; Url = $m.Url } }
+}
+
+# ---------------------------------------------------------------------
+#  Marcas de winget: paquetes que "winget upgrade" lista siempre aunque no haya nada que hacer
+#  (versión instalada desconocida ya actualizada, o versión nueva que no aplica a este equipo).
+#  Se ignoran hasta que salga una versión distinta.
+# ---------------------------------------------------------------------
+function Get-WXWingetMarks {
+    $f = Join-Path $Global:WXDataDir 'winget-marcas.json'
+    $h = @{}
+    if (Test-Path -LiteralPath $f) { try { (Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value } } catch {} }
+    $h
+}
+function Set-WXWingetMark([string]$Id, [string]$Version, [string]$Reason) {
+    $h = Get-WXWingetMarks
+    $h[$Id] = [pscustomobject]@{ V = $Version; R = $Reason; T = (Get-Date).ToString('yyyy-MM-dd') }
+    try { [pscustomobject]$h | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $Global:WXDataDir 'winget-marcas.json') -Encoding UTF8 } catch {}
+}
+function Get-WXWingetHomepage([string]$Id) {
+    # Web oficial del paquete según su manifiesto de winget
+    # (página del programa o del editor; si el manifiesto no las tiene, el instalador en el servidor oficial,
+    # que desde el navegador suele descargarse aunque bloquee a winget)
+    $out = @(& winget.exe show --id $Id -e --accept-source-agreements --disable-interactivity 2>$null | ForEach-Object { "$_" })
+    foreach ($rx in '^\s*(Página principal|Homepage|Dirección URL del paquete|Package Url)\s*:\s*(https?://\S+)',
+                    '^\s*(Dirección URL del editor|Publisher Url)\s*:\s*(https?://\S+)',
+                    '^\s*(Dirección URL del instalador|Installer Url)\s*:\s*(https?://\S+)') {
+        foreach ($l in $out) { if ($l -match $rx) { return $matches[2] } }
+    }
+    ''
 }
 
 function Show-WXAvailableUpgrades {

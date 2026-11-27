@@ -161,11 +161,14 @@ function Get-WXOutdatedApps {
     $starts = @([regex]::Matches($lines[$sep - 1], '\S+') | ForEach-Object { $_.Index })
     if ($starts.Count -lt 4) { return }
     $field = { param($line, $n) $a = $starts[$n]; if ($a -ge $line.Length) { return '' }; $b = if ($n + 1 -lt $starts.Count) { [Math]::Min($starts[$n + 1], $line.Length) } else { $line.Length }; $line.Substring($a, $b - $a).Trim() }
+    $marks = Get-WXWingetMarks
     for ($i = $sep + 1; $i -lt $lines.Count; $i++) {
         $l = $lines[$i]
         if (-not $l.Trim()) { break }
         $name = & $field $l 0; $id = & $field $l 1; $cur = & $field $l 2; $new = & $field $l 3
         if (-not $id -or $id -match '\s' -or -not $new) { continue }
+        # Ya actualizado con versión instalada desconocida, o la versión nueva no aplica a este equipo
+        if ($marks.ContainsKey($id) -and "$($marks[$id].V)" -eq $new) { Write-WXLog "   $name ($new): $($marks[$id].R) desde el $($marks[$id].T); no se propone de nuevo." 'VERB'; continue }
         [pscustomobject][ordered]@{
             Tipo = 'Programa'; Nombre = $name; Actual = $cur; Nueva = $new; Tamano = ''; Detalle = "winget: $id"
             Color = $Global:WXC.Warn; Sev = 1
@@ -175,7 +178,24 @@ function Get-WXOutdatedApps {
     }
 }
 
+# Una sola búsqueda a la vez: si el Resumen y la pestaña Actualizaciones la piden juntos (p. ej. tras
+# actualizar algo), la segunda espera a la primera y usa su resultado en lugar de repetirla.
 function Get-WXAllPendingUpdates {
+    if (-not $Global:WXSync) { return Find-WXAllPendingUpdates }
+    if (-not $Global:WXSync.UpdLock) { $Global:WXSync.UpdLock = New-Object object }
+    $lock = $Global:WXSync.UpdLock
+    if (-not [Threading.Monitor]::TryEnter($lock)) {
+        Write-WXLog 'Ya hay una búsqueda de actualizaciones en curso: se espera a su resultado en lugar de repetirla.' 'VERB'
+        [Threading.Monitor]::Enter($lock)
+    }
+    try {
+        $s = $Global:WXSync.UpdSummary
+        if ($s -and $s.Rows -and ((Get-Date) - $s.Time).TotalSeconds -lt 90) { return $s.Rows }
+        Find-WXAllPendingUpdates
+    } finally { [Threading.Monitor]::Exit($lock) }
+}
+
+function Find-WXAllPendingUpdates {
     # Las cuatro búsquedas son independientes: van en paralelo y el total es lo que tarde la más lenta
     Write-WXLog 'Buscando a la vez: Windows Update (sistema y Defender), programas desactualizados (winget) y controladores oficiales...' 'STEP'
     $t0 = Get-Date
@@ -220,11 +240,12 @@ function Get-WXAllPendingUpdates {
         DriverOld = @($drv | Where-Object { $_.Sev -eq 1 }).Count
         DriverNew = @($tools | Where-Object { $_.Sev -eq 1 }).Count
         DriversBlocked = ((Get-WXRegValueInfo 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ExcludeWUDriversInQualityUpdate').Value -eq 1)
+        Rows = @(@($wu) + @($apps) + @($drv) + @($tools))
     }
     if ($Global:WXSync) { $Global:WXSync.UpdSummary = $sum }
     Write-WXLog ("Pendiente: {0} de Windows · {1} de Defender · {2} programas · {3} controladores con versión nueva del fabricante · {4} genéricos · {5} antiguos" -f $sum.Windows, $sum.Defender, $sum.Apps, $sum.DriverNew, $sum.DriverGeneric, $sum.DriverOld) 'OK'
     if (-not $sum.DriversBlocked) { Write-WXLog 'Windows Update puede sustituir tus controladores oficiales por los suyos: usa "Bloquear controladores de Windows Update".' 'WARN' }
-    @($wu) + @($apps) + @($drv) + @($tools)
+    $sum.Rows
 }
 
 function Get-WXUpdateSummary {
@@ -293,7 +314,8 @@ function Update-WXEverything {
     Write-WXLog '==== 2/5 · Windows Update (solo sistema, sin controladores) ====' 'STEP'
     try { Install-WXWindowsUpdates } catch { Write-WXLog "Windows Update: $($_.Exception.Message)" 'ERROR' }
     Write-WXLog '==== 3/5 · Programas (winget) ====' 'STEP'
-    if (Test-WXWinget) { Update-WXAllApps } else { Write-WXLog 'winget no está disponible.' 'WARN' }
+    $appPages = @()
+    if (Test-WXWinget) { $appPages = @(Update-WXAllApps | Where-Object { $_.ManualApp -and $_.Url } | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Url = $_.Url; Tool = 'descarga manual desde su web' } }) } else { Write-WXLog 'winget no está disponible.' 'WARN' }
     Write-WXLog '==== 4/5 · Apps de Microsoft Store ====' 'STEP'
     Update-WXStoreApps
     Write-WXLog '==== 5/5 · Controladores OFICIALES de los fabricantes (instalación autónoma) ====' 'STEP'
@@ -302,5 +324,5 @@ function Update-WXEverything {
     if ($res.Reboot) { Write-WXLog 'Se han instalado controladores: REINICIA el equipo para completarlos.' 'WARN' }
     if ($Global:WXSync) { $Global:WXSync.UpdSummary = $null }
     Write-WXLog 'Actualización completa terminada. Si se instalaron actualizaciones de Windows, reinicia.' 'OK'
-    $open
+    @($open) + @($appPages)
 }
