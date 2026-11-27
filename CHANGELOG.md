@@ -3,6 +3,17 @@
 Todos los cambios importantes de WinX. Las fechas son las de publicación en GitHub.
 Las copias instaladas con `irm romezzn.github.io/WinX | iex` se actualizan solas al abrirse (desde 2026-11-27).
 
+## 2026-11-27 · revisión 3
+
+### Correcciones
+- **La actualización automática fallaba con "archivo en uso" (`winx.ico`).**
+  - **Causa:** las ventanas de WinX cargaban el icono desde su ruta y lo dejaban bloqueado mientras estaban abiertas.
+  - **Solución:** ahora el icono se lee en memoria, tanto en la ventana principal como en la de actualización.
+  - **Si un archivo sigue en uso** (por ejemplo, una ventana de una versión anterior aún abierta), se reintenta unos segundos y, si no, se explica que hay que cerrarla.
+  - **Con las versiones anteriores abiertas:** cierra todas las ventanas de WinX una vez para que esta actualización se complete.
+- **PhotoCraft (MSI 1603):** su instalador se instala solo para el usuario actual (`MSIINSTALLPERUSER=1`) aunque se pida para todo el equipo. WinX lee el registro del instalador y, si el programa ya está instalado para todos los usuarios, repite con `ALLUSERS=1`.
+- **PowerShell 7 y otros programas localizados por nombre:** cuando winget solo encuentra el programa por su nombre, la desinstalación y reinstalación (versión nueva con otro tipo de instalador) usan también el nombre. Antes buscaban por Id y no lo encontraban.
+
 ## 2026-11-27 · revisión 2
 
 ### Correcciones en la actualización de programas (winget)

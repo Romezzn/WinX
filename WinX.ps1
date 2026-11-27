@@ -321,7 +321,12 @@ try {
 } catch { Write-WXLog "No se pudo cargar el logo: $($_.Exception.Message)" 'WARN' }
 $Global:WXIconFile = Join-Path $WXRoot 'assets\winx.ico'
 if (Test-Path -LiteralPath $Global:WXIconFile) {
-    try { $Window.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]$Global:WXIconFile) } catch {}
+    # Se lee en memoria: cargarlo desde la ruta deja el archivo bloqueado mientras WinX está abierto
+    # y la actualización automática no podría sustituirlo
+    try {
+        $ms = New-Object System.IO.MemoryStream (, [IO.File]::ReadAllBytes($Global:WXIconFile))
+        $Window.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create($ms, 'None', 'OnLoad')
+    } catch {}
 }
 
 # ---------- Barra de título propia (WindowChrome) ----------

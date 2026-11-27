@@ -94,7 +94,11 @@ function Update-WXAllApps {
         $key = "Winget|$($p.XId)"
         Set-WXProgress $key -Text 'Preparando...'
         Write-WXLog ("[{0}/{1}] {2}  {3} → {4}" -f $i, $list.Count, $p.Nombre, $p.Actual, $p.Nueva) 'STEP'
-        $base = @('upgrade', '--id', $p.XId, '-e', '--silent', '--include-unknown', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+        $opts = @('--silent', '--include-unknown', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+        # Cómo se localiza el programa instalado; si hace falta buscarlo de otra forma, los pasos siguientes
+        # (carpeta, todos los usuarios, desinstalar y reinstalar) usan esa misma forma
+        $sel = @('--id', $p.XId, '-e')
+        $base = @('upgrade') + $sel + $opts
         $code = Invoke-WXNative winget.exe $base -ProgressKey $key
         if ($code -eq -1978335137) {
             # 0x8A15005F: el instalador exige indicar la carpeta -> se usa la actual
@@ -104,19 +108,27 @@ function Update-WXAllApps {
         if ($code -eq -1978335212) {
             # 0x8A150014: aparece en "winget upgrade" pero no se encuentra por Id exacto (el programa instalado
             # está asociado al paquete por otra vía) -> sin coincidencia exacta y, si no, por su nombre
-            $noExact = @($base | Where-Object { $_ -ne '-e' }) + @('--source', 'winget')
             Write-WXLog '   winget no lo localiza por su Id exacto: se reintenta sin coincidencia exacta.' 'INFO'
-            $code = Invoke-WXNative winget.exe $noExact -ProgressKey $key
+            $sel = @('--id', $p.XId, '--source', 'winget'); $base = @('upgrade') + $sel + $opts
+            $code = Invoke-WXNative winget.exe $base -ProgressKey $key
             if ($code -eq -1978335212) {
                 Write-WXLog "   Se reintenta buscándolo por su nombre ($($p.Nombre))." 'INFO'
-                $code = Invoke-WXNative winget.exe @('upgrade', '--name', $p.Nombre, '-e', '--source', 'winget', '--silent', '--include-unknown', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity') -ProgressKey $key
+                $sel = @('--name', $p.Nombre, '-e', '--source', 'winget'); $base = @('upgrade') + $sel + $opts
+                $code = Invoke-WXNative winget.exe $base -ProgressKey $key
             }
         }
         if ($code -eq -1978335159) {
-            # 0x8A150049: el instalador falló. Lo más habitual: el programa está instalado para todos los
-            # usuarios y winget lo intenta solo para el actual -> se repite para todo el equipo
-            Write-WXLog '   El instalador falló: se reintenta instalándolo para todos los usuarios (--scope machine).' 'INFO'
-            $code = Invoke-WXNative winget.exe ($base + @('--scope', 'machine')) -ProgressKey $key
+            # 0x8A150049: el instalador falló. Se mira su registro: si el programa está instalado para todos
+            # los usuarios y el MSI se empeña en instalarse solo para el actual, se le indica ALLUSERS=1
+            $log = Get-ChildItem -Path "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir" -Filter "$($p.XId).*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $txt = if ($log) { try { $t = [IO.File]::ReadAllText($log.FullName, [Text.Encoding]::Unicode); if ($t -notmatch 'MSI|Product') { $t = [IO.File]::ReadAllText($log.FullName) }; $t } catch { '' } } else { '' }
+            if ($txt -match 'installed for everyone|ALLUSERS=1|already installed for all users') {
+                Write-WXLog '   El programa está instalado para todos los usuarios y su instalador intenta hacerlo solo para el actual: se reintenta con ALLUSERS=1.' 'INFO'
+                $code = Invoke-WXNative winget.exe ($base + @('--scope', 'machine', '--custom', 'ALLUSERS=1 MSIINSTALLPERUSER=""')) -ProgressKey $key
+            } else {
+                Write-WXLog '   El instalador falló: se reintenta instalándolo para todos los usuarios (--scope machine).' 'INFO'
+                $code = Invoke-WXNative winget.exe ($base + @('--scope', 'machine')) -ProgressKey $key
+            }
         }
         if ($code -eq -2145844845) {
             # 0x80190193 (HTTP 403): el servidor del fabricante no permite descargas automatizadas
@@ -127,7 +139,7 @@ function Update-WXAllApps {
         if ($code -eq -1978335090) {
             # 0x8A15008E: la versión nueva usa otra tecnología de instalación -> desinstalar e instalar la nueva
             Write-WXLog "   La versión nueva usa otro tipo de instalador: se desinstala la actual y se instala la $($p.Nueva)." 'INFO'
-            $u = Invoke-WXNative winget.exe @('uninstall', '--id', $p.XId, '-e', '--silent', '--accept-source-agreements', '--disable-interactivity') -ProgressKey $key
+            $u = Invoke-WXNative winget.exe (@('uninstall') + $sel + @('--silent', '--accept-source-agreements', '--disable-interactivity')) -ProgressKey $key
             if ($u -eq 0) { $code = Invoke-WXNative winget.exe @('install', '--id', $p.XId, '-e', '--source', 'winget', '--silent', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity') -ProgressKey $key }
             else { Write-WXLog "   No se pudo desinstalar la versión actual (código $(Format-WXExitCode $u)): se deja como estaba." 'WARN' }
         }

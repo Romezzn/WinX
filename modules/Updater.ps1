@@ -29,7 +29,10 @@ function Show-WXUpdateSplash([string]$Text) {
         $w.Background = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#071220')
         $w.BorderBrush = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#22D3EE'); $w.BorderThickness = 1
         $ico = Join-Path $Global:WXRoot 'assets\winx.ico'
-        if (Test-Path -LiteralPath $ico) { try { $w.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]$ico) } catch {} }
+        if (Test-Path -LiteralPath $ico) {
+            # En memoria: si se carga desde la ruta, el archivo queda bloqueado y no se puede sustituir
+            try { $w.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object System.IO.MemoryStream (, [IO.File]::ReadAllBytes($ico))), 'None', 'OnLoad') } catch {}
+        }
         $sp = New-Object System.Windows.Controls.StackPanel; $sp.Margin = '28,20,28,22'
         $t1 = New-Object System.Windows.Controls.TextBlock; $t1.Text = 'WINX'; $t1.FontFamily = 'Bahnschrift'; $t1.FontSize = 22
         $t1.Foreground = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#22D3EE')
@@ -74,9 +77,14 @@ function Invoke-WXSelfUpdate {
         $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $src.FullName 'WinX.ps1'), [ref]$null, [ref]$errs)
         if ($errs) { throw "El WinX.ps1 descargado tiene errores: $($errs[0].Message)" }
 
-        # Espejo de la versión nueva; local\ (botones personales) y version.txt se conservan
-        $rc = robocopy $src.FullName $Root /MIR /XD local /XF version.txt /R:2 /W:1 /NFL /NDL /NJH /NJS /NP
-        if ($LASTEXITCODE -ge 8) { throw "No se pudieron copiar los archivos (robocopy $LASTEXITCODE): $($rc -join ' ')" }
+        # Espejo de la versión nueva; local\ (botones personales) y version.txt se conservan.
+        # Si un archivo está en uso (p. ej. otra ventana de WinX de una versión antigua) se reintenta unos segundos.
+        $rc = robocopy $src.FullName $Root /MIR /XD local /XF version.txt /R:8 /W:1 /NFL /NDL /NJH /NJS /NP
+        if ($LASTEXITCODE -ge 8) {
+            $busy = @($rc | Where-Object { "$_" -match 'ERROR 32|siendo utilizado|being used' }).Count
+            if ($busy) { throw 'Algún archivo de WinX está en uso por otra ventana de WinX abierta. Ciérrala y vuelve a abrir WinX para terminar de actualizar.' }
+            throw "No se pudieron copiar los archivos (robocopy $LASTEXITCODE): $(($rc | Where-Object { "$_".Trim() } | Select-Object -Last 3) -join ' ')"
+        }
         Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
         Set-Content -LiteralPath (Join-Path $Root 'version.txt') -Value $latest -Encoding ASCII
         @{ Status = 'updated'; Version = $latest; Previous = $cur }
