@@ -35,6 +35,17 @@ function Get-WXSigner([string]$Path) {
     $r
 }
 
+# Comprueba muchas firmas a la vez (cada comprobación tarda; en paralelo el total baja mucho)
+function Initialize-WXSignerCache([string[]]$Paths) {
+    $todo = @($Paths | Where-Object { $_ -and -not $Global:WXSigCache.ContainsKey($_) } | Select-Object -Unique)
+    if ($todo.Count -lt 6) { return }
+    $n = [Math]::Min(6, [Math]::Ceiling($todo.Count / 4))
+    $chunks = New-Object System.Collections.ArrayList
+    for ($c = 0; $c -lt $n; $c++) { [void]$chunks.Add(@(for ($i = $c; $i -lt $todo.Count; $i += $n) { $todo[$i] })) }
+    $r = Invoke-WXParallel -Items $chunks.ToArray() -Throttle $n -Action { param($list) foreach ($p in $list) { [pscustomobject]@{ P = $p; S = Get-WXSigner $p } } }
+    foreach ($k in $r.Keys) { foreach ($x in $r[$k]) { if ($x.P) { $Global:WXSigCache[$x.P] = $x.S } } }
+}
+
 function Get-WXExeFromCommand([string]$Cmd) {
     if (-not $Cmd) { return $null }
     $c = [Environment]::ExpandEnvironmentVariables($Cmd.Trim())
@@ -201,6 +212,9 @@ function Get-WXAddressScope([string]$Ip) {
 function Get-WXNetConnections {
     param([switch]$ResolveNames)
     $procs = @{}; foreach ($p in Get-Process -ErrorAction SilentlyContinue) { $procs[$p.Id] = $p }
+    # Ruta de cada proceso, una sola vez (leerla en cada fila era lo que más tardaba)
+    $pathByPid = @{}; foreach ($p in $procs.Values) { try { $pathByPid[$p.Id] = $p.Path } catch {} }
+    Initialize-WXSignerCache @($pathByPid.Values)
     $svcByPid = @{}
     foreach ($s in @(Get-CimInstance Win32_Service -Filter 'ProcessId <> 0' -ErrorAction SilentlyContinue)) { $svcByPid[[int]$s.ProcessId] = @($svcByPid[[int]$s.ProcessId]) + $s.Name }
     $names = @{}
@@ -208,7 +222,7 @@ function Get-WXNetConnections {
     $mk = {
         param($proto, $state, $la, $lp, $ra, $rp, $procId)
         $p = $procs[[int]$procId]
-        $path = $null; try { $path = $p.Path } catch {}
+        $path = $pathByPid[[int]$procId]
         $pname = if ($procId -eq 4) { 'System (núcleo)' } elseif ($p) { $p.ProcessName } else { "PID $procId" }
         $signer = if ($path) { Get-WXSigner $path } else { '' }
         $svcs = (@($svcByPid[[int]$procId]) | Where-Object { $_ }) -join ', '

@@ -51,8 +51,10 @@ function Invoke-WXNative {
     param(
         [Parameter(Mandatory, Position = 0)][string]$FilePath,
         [Parameter(Position = 1)][string[]]$Arguments = @(),
-        [switch]$Oem   # salida en página de códigos OEM (net, netsh, cscript...)
+        [switch]$Oem,          # salida en página de códigos OEM (net, netsh, cscript...)
+        [string]$ProgressKey   # winget: progreso real (descarga e instalación) en la fila de ese programa
     )
+    if ($ProgressKey) { return Invoke-WXNativeLive -FilePath $FilePath -Arguments $Arguments -ProgressKey $ProgressKey }
     $prev = $null
     if ($Oem) {
         try {
@@ -74,6 +76,167 @@ function Invoke-WXNative {
         if ($prev) { try { [Console]::OutputEncoding = $prev } catch {} }
     }
     return $code
+}
+
+# ---------------------------------------------------------------------
+#  Progreso por elemento (barra en la fila del programa que se instala o actualiza)
+#  Pct -1 = fase sin porcentaje conocido (barra animada continua)
+# ---------------------------------------------------------------------
+function Set-WXProgress {
+    param(
+        [Parameter(Mandatory)][string]$Key, [int]$Pct = -1, [string]$Text = '',
+        [ValidateSet('queued', 'run', 'ok', 'fail', 'clear')][string]$State = 'run'
+    )
+    if (-not $Global:WXSync -or -not $Global:WXSync.Progress) { return }
+    $Global:WXSync.Progress[$Key] = [pscustomobject]@{ Pct = $Pct; Text = $Text; State = $State }
+    $Global:WXSync.ProgressVer = [DateTime]::UtcNow.Ticks
+}
+
+# Igual que Invoke-WXNative, pero lee la salida carácter a carácter: winget redibuja su barra
+# con retornos de carro, así se ve el porcentaje real de la descarga mientras ocurre.
+function Invoke-WXNativeLive {
+    param([string]$FilePath, [string[]]$Arguments, [string]$ProgressKey)
+    $exe = (Get-Command $FilePath -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $exe) { $exe = $FilePath }
+    $argLine = ($Arguments | ForEach-Object { if ("$_" -match '[\s"]') { '"' + ("$_" -replace '"', '\"') + '"' } else { "$_" } }) -join ' '
+    Write-WXLog ("{0} {1}" -f (Split-Path $FilePath -Leaf), $argLine).TrimEnd() 'CMD'
+    $psi = New-Object System.Diagnostics.ProcessStartInfo $exe, $argLine
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $units = @{ B = 1; KB = 1KB; MB = 1MB; GB = 1GB }
+    $st = @{ Pct = -2; Text = '' }
+    # Descarga: winget la delega en Optimización de distribución, que da el tamaño total pero no lo
+    # descargado hasta el final; lo descargado se mide con los bytes recibidos por el adaptador de red
+    # que más tráfico recibe desde que empezó (no se suman adaptadores: los virtuales duplican el tráfico).
+    $dl = @{ On = $false; Url = ''; Total = 0; Rx0 = @{}; T0 = $null; NextSize = $null; Head = $false }
+    $rxNow = {
+        $h = @{}
+        foreach ($n in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($n.OperationalStatus -eq 'Up' -and $n.NetworkInterfaceType -ne 'Loopback') { try { $h[$n.Id] = $n.GetIPStatistics().BytesReceived } catch {} }
+        }
+        $h
+    }
+    $poll = {
+        if (-not $dl.On) { return }
+        if (-not $dl.Total -and (Get-Date) -ge $dl.NextSize) {
+            $dl.NextSize = (Get-Date).AddSeconds(1)
+            try { $do = @(Get-DeliveryOptimizationStatus -ErrorAction Stop | Where-Object { "$($_.SourceURL)" -eq $dl.Url -and $_.FileSize -gt 0 })[0]; if ($do) { $dl.Total = [double]$do.FileSize } } catch {}
+            if (-not $dl.Total -and -not $dl.Head -and ((Get-Date) - $dl.T0).TotalSeconds -gt 2) {
+                $dl.Head = $true
+                try { $r = Invoke-WebRequest -Uri $dl.Url -Method Head -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop; $dl.Total = [double]"0$($r.Headers['Content-Length'])" } catch {}
+            }
+        }
+        $now = & $rxNow
+        $got = 0
+        foreach ($k in $now.Keys) { if ($dl.Rx0.ContainsKey($k)) { $d = $now[$k] - $dl.Rx0[$k]; if ($d -gt $got) { $got = $d } } }
+        if ($dl.Total -gt 0) {
+            $pct = [int][Math]::Min(99, 100 * $got / $dl.Total)
+            & $report $pct ('{0} % · {1:N0}/{2:N0} MB' -f $pct, ([Math]::Min($got, $dl.Total) / 1MB), ($dl.Total / 1MB))
+        } elseif ($got -gt 0) { & $report -1 ('Descargando · {0:N0} MB' -f ($got / 1MB)) }
+    }
+    $report = {
+        param([int]$Pct, [string]$Text)
+        if ($Pct -eq $st.Pct -and $Text -eq $st.Text) { return }
+        $st.Pct = $Pct; $st.Text = $Text
+        Set-WXProgress -Key $ProgressKey -Pct $Pct -Text $Text
+    }
+    $handle = {
+        param([string]$s)
+        $l = $s.TrimEnd()
+        if (-not $l.Trim()) { return }
+        $m = [regex]::Match($l, '([\d.,]+)\s*(B|KB|MB|GB)\s*/\s*([\d.,]+)\s*(B|KB|MB|GB)')
+        if ($m.Success) {
+            $done = [double]($m.Groups[1].Value -replace ',', '.') * $units[$m.Groups[2].Value]
+            $total = [double]($m.Groups[3].Value -replace ',', '.') * $units[$m.Groups[4].Value]
+            if ($total -gt 0) { $pc = [int][Math]::Min(100, 100 * $done / $total); & $report $pc ("{0} % · {1}/{2} {3}" -f $pc, $m.Groups[1].Value, $m.Groups[3].Value, $m.Groups[4].Value) }
+            return
+        }
+        if ($l -match '[█▒░]') { $p = [regex]::Match($l, '(\d{1,3})\s*%'); if ($p.Success) { & $report ([int]$p.Groups[1].Value) "$($p.Groups[1].Value) %" }; return }
+        if ($l -match '^\s*[-\\|/]\s*$') { return }
+        Write-WXLog "   $l"
+        $u = [regex]::Match($l, '^\s*(?:Descargando|Downloading)\s+(https?://\S+)')
+        if ($u.Success) {
+            $dl.On = $true; $dl.Url = $u.Groups[1].Value; $dl.Total = 0; $dl.Head = $false; $dl.T0 = Get-Date; $dl.NextSize = Get-Date; $dl.Rx0 = & $rxNow
+            & $report 0 'Descargando...'
+            return
+        }
+        switch -Regex ($l) {
+            'hash'                                { $dl.On = $false; & $report 100 'Descarga verificada' }
+            'desinstal|uninstall'                 { $dl.On = $false; & $report -1 'Desinstalando...' }
+            'Iniciando.*instal|Starting.*install' { $dl.On = $false; & $report -1 'Instalando...' }
+        }
+    }
+    $code = -1
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $sb = New-Object System.Text.StringBuilder
+        $buf = New-Object char[] 1024
+        $rd = $p.StandardOutput
+        $task = $rd.ReadAsync($buf, 0, $buf.Length)
+        while ($true) {
+            # Mientras winget no escribe nada (p. ej. durante la descarga) se mide el progreso
+            if (-not $task.Wait(300)) { try { & $poll } catch {}; continue }
+            $n = $task.Result
+            if ($n -le 0) { break }
+            for ($i = 0; $i -lt $n; $i++) {
+                $c = $buf[$i]
+                if ($c -eq "`r" -or $c -eq "`n") { if ($sb.Length) { & $handle $sb.ToString(); [void]$sb.Clear() } }
+                else { [void]$sb.Append($c) }
+            }
+            try { & $poll } catch {}
+            $task = $rd.ReadAsync($buf, 0, $buf.Length)
+        }
+        if ($sb.Length) { & $handle $sb.ToString() }
+        $p.WaitForExit()
+        foreach ($l in ("$($errTask.Result)" -split "`r?`n")) { if ($l.Trim()) { Write-WXLog "   $($l.TrimEnd())" } }
+        $code = $p.ExitCode
+        Write-WXLog "   (código de salida $code)" 'CMD'
+    } catch { Write-WXLog "   No se pudo ejecutar $FilePath : $($_.Exception.Message)" 'ERROR' }
+    return $code
+}
+
+# ---------------------------------------------------------------------
+#  Trabajo en paralelo: cada elemento en su propio hilo, con los módulos de WinX cargados.
+#  Para lo que es independiente y espera a la red o al sistema (consultas, comprobaciones).
+#  Nunca para instaladores: Windows solo admite uno a la vez.
+# ---------------------------------------------------------------------
+$Global:WXParallelBoot = @'
+param($__s, $__item, $__sync, $__root)
+$Global:WXSync = $__sync; $Global:WXRoot = $__root
+$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Continue'
+if (-not (Get-Command Write-WXLog -ErrorAction SilentlyContinue)) {
+    . (Join-Path $__root 'modules\Core.ps1')
+    foreach ($m in Get-ChildItem -LiteralPath (Join-Path $__root 'modules') -Filter '*.ps1' | Where-Object { $_.Name -notin 'Core.ps1', 'Updater.ps1' }) { . $m.FullName }
+}
+& ([scriptblock]::Create($__s)) $__item
+'@
+function Start-WXParallel {
+    param([Parameter(Mandatory)][object[]]$Items, [Parameter(Mandatory)][scriptblock]$Action, [int]$Throttle = 4)
+    $pool = [runspacefactory]::CreateRunspacePool(1, [Math]::Max(1, [Math]::Min($Throttle, $Items.Count)))
+    $pool.Open()
+    $tasks = for ($i = 0; $i -lt $Items.Count; $i++) {
+        $ps = [powershell]::Create(); $ps.RunspacePool = $pool
+        [void]$ps.AddScript($Global:WXParallelBoot).AddArgument($Action.ToString()).AddArgument($Items[$i]).AddArgument($Global:WXSync).AddArgument($Global:WXRoot)
+        @{ I = $i; PS = $ps; H = $ps.BeginInvoke() }
+    }
+    @{ Pool = $pool; Tasks = @($tasks) }
+}
+function Receive-WXParallel($Batch) {
+    # Devuelve un diccionario índice -> salida (array) de cada elemento, en el orden de entrada
+    $res = @{}
+    foreach ($t in $Batch.Tasks) {
+        try { $res[$t.I] = @($t.PS.EndInvoke($t.H)) } catch { $res[$t.I] = @(); Write-WXLog "Tarea paralela: $($_.Exception.Message)" 'WARN' }
+        foreach ($e in @($t.PS.Streams.Error)) { Write-WXLog "   $($e.Exception.Message)" 'VERB' }
+        $t.PS.Dispose()
+    }
+    $Batch.Pool.Close(); $Batch.Pool.Dispose()
+    $res
+}
+function Invoke-WXParallel {
+    param([Parameter(Mandatory)][object[]]$Items, [Parameter(Mandatory)][scriptblock]$Action, [int]$Throttle = 4)
+    Receive-WXParallel (Start-WXParallel -Items $Items -Action $Action -Throttle $Throttle)
 }
 
 # ---------------------------------------------------------------------

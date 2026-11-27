@@ -773,13 +773,23 @@ function Invoke-WXSecurityAudit {
     param([string[]]$Ids)   # sin Ids = auditoría completa; con Ids = repetir solo esas comprobaciones
     $Global:WXAuditCache = @{}
     $all = Get-WXAuditChecks
+    if (-not $Ids) {
+        # Auditoría completa: las comprobaciones son de solo lectura e independientes -> 3 hilos en paralelo
+        $groups = New-Object System.Collections.ArrayList
+        for ($g = 0; $g -lt 3; $g++) { [void]$groups.Add([string[]]@(for ($n = $g; $n -lt $all.Count; $n += 3) { $all[$n].Id })) }
+        if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Write-WXLog 'Sin permisos de administrador: algunas comprobaciones se marcarán como "No aplica".' 'WARN'
+        }
+        $r = Invoke-WXParallel -Items $groups.ToArray() -Throttle 3 -Action { param($ids) $Global:WXAuditInner = $true; Invoke-WXSecurityAudit -Ids $ids }
+        return @($r.Keys | Sort-Object | ForEach-Object { $r[$_] } | Sort-Object Order)
+    }
     $checks = if ($Ids) { @($all | Where-Object { $Ids -contains $_.Id }) } else { $all }
     $order = @{}; for ($n = 0; $n -lt $all.Count; $n++) { $order[$all[$n].Id] = $n + 1 }
     # Comprobaciones que solo dan un resultado fiable con permisos de administrador
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $adminOnly = @('sys.secureboot', 'sys.tpm', 'sys.bitlocker', 'sys.restore', 'atk.psv2', 'atk.recall', 'atk.dep', 'acc.lockout', 'acc.minlen',
                    'log.audit', 'log.process', 'log.size', 'log.cleared', 'log.failedlogons', 'log.newusers', 'av.exclusions')
-    if (-not $isAdmin) { Write-WXLog 'Sin permisos de administrador: algunas comprobaciones se marcarán como "No aplica".' 'WARN' }
+    if (-not $isAdmin -and -not $Global:WXAuditInner) { Write-WXLog 'Sin permisos de administrador: algunas comprobaciones se marcarán como "No aplica".' 'WARN' }
     $cat = ''
     $i = 0
     foreach ($c in $checks) {

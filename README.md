@@ -14,7 +14,9 @@ irm romezzn.github.io/WinX | iex
 
 (o la dirección completa: `irm https://raw.githubusercontent.com/Romezzn/WinX/main/install.ps1 | iex`)
 
-Descarga la última versión, la instala en tu carpeta de usuario (`%LOCALAPPDATA%\WinX\app`, sin necesitar administrador), crea el acceso directo **WinX** en el escritorio y la abre; WinX pide los permisos de administrador al arrancar. Todo se ejecuta dentro de la consola en la que pegas la línea: no se lanza ningún proceso con "descargar y ejecutar" en su línea de comandos. Volver a ejecutar la línea actualiza WinX (se conservan registros, ajustes aplicados y copias de seguridad).
+Descarga la última versión, la instala en tu carpeta de usuario (`%LOCALAPPDATA%\WinX\app`, sin necesitar administrador), crea el acceso directo **WinX** en el escritorio y la abre; WinX pide los permisos de administrador al arrancar. Todo se ejecuta dentro de la consola en la que pegas la línea: no se lanza ningún proceso con "descargar y ejecutar" en su línea de comandos. Volver a ejecutar la línea reinstala WinX (se conservan registros, ajustes aplicados, copias de seguridad y `local\`).
+
+**Actualización automática:** cada vez que se abre, WinX compara su versión (`version.txt`) con el último commit de GitHub. Si hay una nueva, la descarga, sustituye sus archivos y se reinicia ya actualizado. Sin conexión arranca con la versión que tiene. Para no actualizar: `WinX.ps1 -SinActualizar`. Las copias de desarrollo (con `.git`) nunca se actualizan solas. Qué cambia en cada versión: [CHANGELOG.md](CHANGELOG.md).
 
 ### Desde una copia local
 

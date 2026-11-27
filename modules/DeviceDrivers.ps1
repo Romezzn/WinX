@@ -94,14 +94,14 @@ function Search-WXDriverCatalog([string]$Query) {
     $ProgressPreference = 'SilentlyContinue'
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
     $cacheDir = Join-Path $Global:WXDataDir 'cache\catalogo'
-    if (-not (Test-Path -LiteralPath $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force -ErrorAction SilentlyContinue | Out-Null }
     $cache = Join-Path $cacheDir (($Query -replace '[^\w&]', '_') + '.html')
     $html = $null
     if ((Test-Path -LiteralPath $cache) -and ((Get-Date) - (Get-Item -LiteralPath $cache).LastWriteTime).TotalHours -lt 2) { $html = [IO.File]::ReadAllText($cache) }
     for ($try = 1; -not $html -and $try -le 3; $try++) {
         $r = (Invoke-WebRequest "$Global:WXCatalogBase/Search.aspx?q=$([uri]::EscapeDataString($Query))" -UseBasicParsing -TimeoutSec 40 -ErrorAction Stop).Content
         # Página válida: tabla de resultados o el aviso "sin resultados". Cualquier otra cosa es un fallo del servidor.
-        if ($r -match 'catalogBody_updateMatches|did not find any results') { $html = $r; [IO.File]::WriteAllText($cache, $r) }
+        if ($r -match 'catalogBody_updateMatches|did not find any results') { $html = $r; try { [IO.File]::WriteAllText($cache, $r) } catch {} }   # sin caché también vale
         elseif ($try -lt 3) { Start-Sleep -Seconds (3 * $try) }
     }
     if (-not $html) { throw 'el catálogo de Microsoft no respondió correctamente (posible límite de consultas)' }
@@ -134,13 +134,23 @@ function Get-WXDeviceDriverItems {
     Write-WXLog "Dispositivos analizados: $($devs.Count) ($(@($groups).Count) modelos distintos de chip). Buscando el controlador del fabricante de cada uno..." 'STEP'
     $n = 0; $failed = 0
     $records = Get-WXDriverRecord
+    # Consultas al catálogo en paralelo (4 a la vez: más provoca el límite de consultas del servidor)
+    $groups = @($groups)
+    $found = if ($groups.Count) {
+        Invoke-WXParallel -Items @($groups | ForEach-Object { $_.Name }) -Throttle 4 -Action {
+            param($q)
+            try { Search-WXDriverCatalog $q } catch { [pscustomobject]@{ WXError = $_.Exception.Message } }
+        }
+    } else { @{} }
+    $gi = -1
     foreach ($g in $groups) {
-        $n++
+        $n++; $gi++
         $first = $g.Group[0]
         $vendor = $first.Vendor
-        Write-WXLog ("   [{0}/{1}] {2} · {3}" -f $n, @($groups).Count, $first.Name, $g.Name) 'VERB'
-        $rows = @()
-        try { $rows = @(Search-WXDriverCatalog $g.Name) } catch { $failed++; Write-WXLog "   Catálogo ($($g.Name)): $($_.Exception.Message)" 'WARN'; continue }
+        Write-WXLog ("   [{0}/{1}] {2} · {3}" -f $n, $groups.Count, $first.Name, $g.Name) 'VERB'
+        $rows = @($found[$gi])
+        $err = @($rows | Where-Object { $_.PSObject.Properties['WXError'] })[0]
+        if ($err) { $failed++; Write-WXLog "   Catálogo ($($g.Name)): $($err.WXError)" 'WARN'; continue }
         # Controladores base del fabricante del chip (no extensiones/componentes de OEM, no "Microsoft")
         $rows = @($rows | Where-Object { $_.V -and $_.Title -notmatch 'Extension|SoftwareComponent|Software Component|^Microsoft' })
         if ($vendor) { $rx = $Global:WXChipVendors[$first.VendorId][1]; $rows = @($rows | Where-Object { $_.Title -match $rx }) }

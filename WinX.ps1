@@ -11,8 +11,12 @@ param(
     # Mantiene visible la ventana de PowerShell (solo para depurar); por defecto se oculta
     [switch]$Consola,
     # Lo usa la tarea programada tras un reinicio: continúa el asistente sin preguntar
-    [switch]$Asistente
+    [switch]$Asistente,
+    # No buscar ni instalar versiones nuevas al arrancar
+    [switch]$SinActualizar
 )
+$Script:LaunchArgs = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSCommandPath`"" +
+    $(if ($Consola) { ' -Consola' } else { '' }) + $(if ($Asistente) { ' -Asistente' } else { '' }) + $(if ($SinActualizar) { ' -SinActualizar' } else { '' })
 
 # ---------------------------------------------------------------------
 #  Arranque: Windows PowerShell 5.1, administrador, STA y sin ventana de consola.
@@ -24,8 +28,7 @@ $needRelaunch = $PSVersionTable.PSEdition -eq 'Core' -or -not $isAdmin -or [Thre
                 (-not $Consola -and $env:WINX_HIDDEN -ne '1')
 if ($needRelaunch) {
     $env:WINX_HIDDEN = '1'   # lo hereda el proceso hijo: evita relanzar en bucle
-    $argList = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSCommandPath`"" + $(if ($Consola) { ' -Consola' } else { '' }) + $(if ($Asistente) { ' -Asistente' } else { '' })
-    $sp = @{ FilePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; ArgumentList = $argList }
+    $sp = @{ FilePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; ArgumentList = $Script:LaunchArgs }
     if (-not $Consola) { $sp.WindowStyle = 'Hidden' }
     if (-not $isAdmin) { $sp.Verb = 'RunAs' }
     try { Start-Process @sp }
@@ -61,9 +64,30 @@ try {
     [void][WinX.Shell]::SetCurrentProcessExplicitAppUserModelID('WinX.ControlDeSistema')
 } catch {}
 
+# Actualización automática: si hay una versión nueva en GitHub se instala y WinX se reinicia con ella
+$Global:WXUpdateInfo = $null
+if ($env:WINX_UPDATED -eq '1') {
+    $env:WINX_UPDATED = $null
+    $Global:WXUpdateInfo = @{ Status = 'updated'; Version = "$(Get-Content -LiteralPath (Join-Path $WXRoot 'version.txt') -TotalCount 1 -ErrorAction SilentlyContinue)".Trim() }
+} elseif (-not $SinActualizar) {
+    try {
+        . (Join-Path $WXRoot 'modules\Updater.ps1')
+        $Global:WXUpdateInfo = Invoke-WXSelfUpdate -Root $WXRoot
+        if ($Global:WXUpdateInfo.Status -eq 'updated') {
+            $env:WINX_UPDATED = '1'   # el proceso nuevo no vuelve a comprobar y anota la actualización en la consola
+            $sp = @{ FilePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; ArgumentList = $Script:LaunchArgs; WorkingDirectory = $WXRoot }
+            if (-not $Consola) { $sp.WindowStyle = 'Hidden' }
+            Start-Process @sp
+            exit
+        }
+    } catch { $Global:WXUpdateInfo = @{ Status = 'failed'; Message = $_.Exception.Message } }
+}
+
 $Global:WXSync = [hashtable]::Synchronized(@{
     LogQueue    = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
     RestoreDone = $false
+    Progress    = [hashtable]::Synchronized(@{})   # "Winget|Id" / "App|Id" -> progreso real de cada elemento
+    ProgressVer = 0
 })
 
 . (Join-Path $WXRoot 'modules\Core.ps1')
@@ -194,6 +218,24 @@ public class WXProgram : WXBindable {
     public string RegKey { get; set; }
     public string PackageFullName { get; set; }
     public ImageSource Icon { get; set; }
+}
+// Progreso de una fila (instalación o actualización): la barra avanza suavemente hacia Target
+public class WXProgress : WXBindable {
+    double _v, _t; bool _ind; string _txt = ""; Visibility _vis = Visibility.Collapsed; Brush _fill;
+    public double Value { get { return _v; } set { _v = value; Raise("Value"); } }
+    public double Target { get { return _t; } set { _t = value; } }
+    public bool Indeterminate { get { return _ind; } set { if (_ind != value) { _ind = value; Raise("Indeterminate"); } } }
+    public string Text { get { return _txt; } set { if (_txt != value) { _txt = value; Raise("Text"); } } }
+    public Visibility Shown { get { return _vis; } set { if (_vis != value) { _vis = value; Raise("Shown"); } } }
+    public Brush Fill { get { return _fill; } set { _fill = value; Raise("Fill"); } }
+    public string State { get; set; }
+    // Un paso de la animación; devuelve true mientras siga moviéndose
+    public bool Step() {
+        double d = _t - _v;
+        if (Math.Abs(d) < 0.4) { if (_v != _t) Value = _t; return false; }
+        Value = _v + d * 0.3;
+        return true;
+    }
 }
 public class WXLeftover : WXBindable {
     public string Kind { get; set; }
@@ -355,6 +397,54 @@ function Update-WXBusy {
     $UI.TxtStatus.Text = if ($fg) { "Trabajando: $($fg.Title) ..." } elseif ($any) { "En segundo plano: $($Script:Jobs[0].Title) ..." } else { 'Listo' }
 }
 
+# ---------------------------------------------------------------------
+#  Barras de progreso por elemento: las tareas publican el progreso real en
+#  WXSync.Progress (Set-WXProgress) y el temporizador lo pinta en la fila del
+#  programa correspondiente, con la barra avanzando de forma suave.
+# ---------------------------------------------------------------------
+$Script:AppProg = @{}                                    # Instalar: id -> lista de WXProgress
+$Script:ProgActive = New-Object 'System.Collections.Generic.HashSet[object]'
+$Script:ProgVerSeen = -1
+$Script:ProgBrush = @{
+    queued = New-WXBrush '#3E6A86'; run = New-WXBrush '#22D3EE'; ok = New-WXBrush '#4ADE80'; fail = New-WXBrush '#F87171'
+}
+function Set-WXProgressView($o, $p) {
+    switch ($p.State) {
+        'clear' { $o.Shown = 'Collapsed'; $o.Indeterminate = $false; $o.Target = 0; $o.Value = 0; return }
+        'queued' { $o.Indeterminate = $false; $o.Target = 0; $o.Value = 0 }
+        'run' {
+            if ($p.Pct -lt 0) { $o.Indeterminate = $true }
+            else { $o.Indeterminate = $false; if ($p.Pct -lt $o.Value - 1) { $o.Value = $p.Pct }; $o.Target = $p.Pct }
+        }
+        default { $o.Indeterminate = $false; $o.Target = 100 }   # ok / fail
+    }
+    $o.Fill = $Script:ProgBrush[$p.State]
+    $o.Text = $(if ($p.Text) { $p.Text } elseif ($p.State -eq 'run' -and $p.Pct -ge 0) { "$($p.Pct) %" } else { '' })
+    $o.Shown = 'Visible'
+    [void]$Script:ProgActive.Add($o)
+}
+function Get-WXProgressTargets {
+    foreach ($id in $Script:AppProg.Keys) { foreach ($o in $Script:AppProg[$id]) { , @("App|$id", $o) } }
+    if ($Script:DataTabs) {
+        foreach ($st in @($Script:DataTabs.Values | Where-Object { $_.Progress })) {
+            foreach ($r in $st.Rows) { if ($r.Prog) { , @("$($r.XKind)|$($r.XId)", $r.Prog) } }
+        }
+    }
+}
+function Update-WXProgressView {
+    $ver = $Global:WXSync.ProgressVer
+    if ($ver -ne $Script:ProgVerSeen) {
+        $Script:ProgVerSeen = $ver
+        foreach ($t in @(Get-WXProgressTargets)) {
+            $p = $Global:WXSync.Progress[$t[0]]
+            if ($p -and $t[1].State -ne "$($p.State)|$($p.Pct)|$($p.Text)") { Set-WXProgressView $t[1] $p; $t[1].State = "$($p.State)|$($p.Pct)|$($p.Text)" }
+        }
+    }
+    if ($Script:ProgActive.Count) {
+        foreach ($o in @($Script:ProgActive)) { if (-not $o.Step()) { [void]$Script:ProgActive.Remove($o) } }
+    }
+}
+
 function Start-WXJob {
     # -Background: tareas de solo lectura (detección de estado) que no bloquean al resto
     param(
@@ -443,6 +533,7 @@ $Script:Timer.Add_Tick({
     }
     if ($sb.Length -gt 0) { $UI.TxtLog.AppendText($sb.ToString()); $UI.TxtLog.ScrollToEnd() }
     if ($Script:LogLines.Count -gt 30000) { $Script:LogLines.RemoveRange(0, 5000); Update-WXLogView }
+    try { Update-WXProgressView } catch {}
 
     foreach ($j in @($Script:Jobs | Where-Object { $_.Handle.IsCompleted })) {
         $Script:Jobs.Remove($j)
@@ -469,7 +560,11 @@ function Get-WXControlText($c) {
     $content = $c.Content
     $txt = if ($content -is [string]) { $content }
            elseif ($content -is [System.Windows.Controls.TextBlock]) { $content.Text }
-           elseif ($content -is [System.Windows.Controls.Panel]) { (@($content.Children | Where-Object { $_ -is [System.Windows.Controls.TextBlock] } | ForEach-Object { $_.Text }) -join ' ') }
+           elseif ($content -is [System.Windows.Controls.Panel]) {
+               # Texto directo o el de la primera fila (casillas de Instalar: fila con icono y nombre + barra de progreso)
+               $first = @($content.Children)[0]
+               $src = if ($first -is [System.Windows.Controls.Panel] -and $content -isnot [System.Windows.Controls.Grid]) { $first.Children } else { $content.Children }
+               (@($src | Where-Object { $_ -is [System.Windows.Controls.TextBlock] } | ForEach-Object { $_.Text }) -join ' ') }
            else { '' }
     if ("$txt".Trim().Length -le 2 -and $c.ToolTip) { $txt = "$($c.ToolTip)" }
     "$txt".Trim()
@@ -518,7 +613,25 @@ foreach ($cat in $Script:AppCatalog) {
         $txt = New-Object System.Windows.Controls.TextBlock
         $txt.Text = $a.name; $txt.VerticalAlignment = 'Center'
         [void]$row.Children.Add($img); [void]$row.Children.Add($txt)
-        $cb.Content = $row; $cb.Tag = $a.id
+        # Barra de progreso de esta app (oculta hasta que se instala)
+        $prog = New-Object WXProgress
+        $pg = New-Object System.Windows.Controls.Grid
+        $pg.DataContext = $prog; $pg.Margin = '27,3,0,3'; $pg.Width = 210; $pg.Height = 14; $pg.HorizontalAlignment = 'Left'
+        [void]$pg.SetBinding([System.Windows.UIElement]::VisibilityProperty, (New-Object System.Windows.Data.Binding 'Shown'))
+        $bar = New-Object System.Windows.Controls.ProgressBar
+        $bar.Minimum = 0; $bar.Maximum = 100
+        [void]$bar.SetBinding([System.Windows.Controls.Primitives.RangeBase]::ValueProperty, (New-Object System.Windows.Data.Binding 'Value'))
+        [void]$bar.SetBinding([System.Windows.Controls.ProgressBar]::IsIndeterminateProperty, (New-Object System.Windows.Data.Binding 'Indeterminate'))
+        [void]$bar.SetBinding([System.Windows.Controls.Control]::ForegroundProperty, (New-Object System.Windows.Data.Binding 'Fill'))
+        $ptx = New-Object System.Windows.Controls.TextBlock
+        $ptx.FontSize = 10; $ptx.FontFamily = 'Cascadia Mono, Consolas'; $ptx.Foreground = New-WXBrush '#E6F7FF'; $ptx.HorizontalAlignment = 'Center'; $ptx.VerticalAlignment = 'Center'
+        [void]$ptx.SetBinding([System.Windows.Controls.TextBlock]::TextProperty, (New-Object System.Windows.Data.Binding 'Text'))
+        [void]$pg.Children.Add($bar); [void]$pg.Children.Add($ptx)
+        $cell = New-Object System.Windows.Controls.StackPanel
+        [void]$cell.Children.Add($row); [void]$cell.Children.Add($pg)
+        if (-not $Script:AppProg.ContainsKey($a.id)) { $Script:AppProg[$a.id] = New-Object System.Collections.ArrayList }   # una app puede estar en varias categorías
+        [void]$Script:AppProg[$a.id].Add($prog)
+        $cb.Content = $cell; $cb.Tag = $a.id
         $cb.ToolTip = if ($a.id -like 'npm:*') { "npm: $($a.id.Substring(4))  (instala Node.js si hace falta)" } else { "winget: $($a.id)" }
         [void]$sp.Children.Add($cb)
         $Script:AppChecks[$a.id] = $cb
@@ -572,6 +685,8 @@ $UI.BtnAppInstall.Add_Click({
     $ids = Get-WXCheckedApps
     if (-not $ids.Count) { Show-WXMsg 'Marca al menos una aplicación.'; return }
     if (-not (Test-WXWingetOrOffer)) { return }
+    if (Get-WXForegroundJob) { Show-WXMsg "Ya hay una tarea en curso ($((Get-WXForegroundJob).Title)). Espera a que termine."; return }
+    foreach ($id in $ids) { Set-WXProgress "App|$id" -Text 'En cola' -State queued }
     Start-WXJob -Title "Instalar $($ids.Count) aplicación(es)" -Arguments @{ Ids = $ids } -Action {
         param($A)
         $i = 0
@@ -1908,9 +2023,25 @@ $Script:DetailLabels = @{
 function New-WXDataTab {
     param(
         [string]$Key, [string]$Header, [string]$Intro, [object[]]$Columns, [string]$Loader,
-        [switch]$Days, [object[]]$Filters = @(), [object[]]$Buttons = @(), [scriptblock]$RowFilter, [scriptblock]$Summary, [int]$DetailWidth = 400
+        [switch]$Days, [object[]]$Filters = @(), [object[]]$Buttons = @(), [scriptblock]$RowFilter, [scriptblock]$Summary, [int]$DetailWidth = 400,
+        # Columna con la barra de progreso real de cada fila (instalaciones y actualizaciones)
+        [switch]$Progress
     )
-    $cols = foreach ($c in $Columns) { '<DataGridTextColumn Header="{0}" Binding="{{Binding {1}}}" Width="{2}" MinWidth="{3}"/>' -f [Security.SecurityElement]::Escape($c.H), $c.B, $(if ($c.W) { $c.W } else { '*' }), $(if ($c.M) { $c.M } else { 40 }) }
+    $cols = @(foreach ($c in $Columns) { '<DataGridTextColumn Header="{0}" Binding="{{Binding {1}}}" Width="{2}" MinWidth="{3}"/>' -f [Security.SecurityElement]::Escape($c.H), $c.B, $(if ($c.W) { $c.W } else { '*' }), $(if ($c.M) { $c.M } else { 40 }) })
+    if ($Progress) {
+        $pcol = @'
+<DataGridTemplateColumn Header="Progreso" Width="170" MinWidth="160">
+          <DataGridTemplateColumn.CellTemplate><DataTemplate>
+            <Grid Visibility="{Binding Prog.Shown, Mode=OneWay}" Margin="1,3" Height="16">
+              <ProgressBar Minimum="0" Maximum="100" Value="{Binding Prog.Value, Mode=OneWay}" IsIndeterminate="{Binding Prog.Indeterminate, Mode=OneWay}" Foreground="{Binding Prog.Fill, Mode=OneWay}"/>
+              <TextBlock Text="{Binding Prog.Text, Mode=OneWay}" FontSize="10" FontFamily="Cascadia Mono, Consolas" Foreground="#E6F7FF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Grid>
+          </DataTemplate></DataGridTemplateColumn.CellTemplate>
+        </DataGridTemplateColumn>
+'@
+        $at = [Math]::Max(0, $cols.Count - 1)   # antes de la última columna (Detalle)
+        $cols = @($cols[0..($at - 1)]) + @($pcol) + @($cols[$at..($cols.Count - 1)])
+    }
     $xaml = @"
 <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
@@ -1944,7 +2075,7 @@ function New-WXDataTab {
         Key = $Key; Header = $Header; Intro = $Intro; Root = $root; Loader = $Loader; UseDays = [bool]$Days; DaysValue = 7
         Grid = $root.FindName('Grid'); Detail = $root.FindName('Detail'); Info = $root.FindName('Info'); Search = $root.FindName('Search')
         Bar = $root.FindName('Bar'); Flt = $root.FindName('Flt'); Rows = @(); Filters = @{}; RowFilter = $RowFilter; Summary = $Summary
-        Loaded = $false; Loading = $false; Extra = @{}
+        Loaded = $false; Loading = $false; Extra = @{}; Progress = [bool]$Progress
     }
     $st.Info.Text = $Intro
     $Script:DataTabs[$Key] = $st
@@ -2007,7 +2138,7 @@ function Show-WXDataDetail($st) {
     $r = $st.Grid.SelectedItem
     if (-not $r) { return }
     $lines = foreach ($p in $r.PSObject.Properties) {
-        if ($p.Name -in 'Color', 'Sev', 'Explicacion', '_q', 'Mensaje', 'Sistema', 'Fallo' -or $p.Name -cmatch '^X[A-Z]') { continue }
+        if ($p.Name -in 'Color', 'Sev', 'Explicacion', '_q', 'Mensaje', 'Sistema', 'Fallo', 'Prog' -or $p.Name -cmatch '^X[A-Z]') { continue }
         if ("$($p.Value)" -ne '') { '{0}: {1}' -f $(if ($Script:DetailLabels.ContainsKey($p.Name)) { $Script:DetailLabels[$p.Name] } else { $p.Name }), $p.Value }
     }
     $txt = ($lines -join "`n") + "`n`n── QUÉ SIGNIFICA ──`n" + $r.Explicacion
@@ -2035,6 +2166,14 @@ function Start-WXDataLoad($st) {
         $s = $Script:DataTabs[$ctx.Key]
         $s.Loading = $false; $s.Loaded = $true
         $s.Rows = @($out | Where-Object { $_ -and $_.PSObject.Properties['_q'] })
+        if ($s.Progress) {
+            foreach ($r in $s.Rows) {
+                $pr = [WXProgress]::new()   # sin envoltorio de PowerShell: si no, la tabla no recibe los avisos de cambio
+                $r | Add-Member -NotePropertyName Prog -NotePropertyValue $pr -Force
+                $k = "$($r.XKind)|$($r.XId)"
+                if ($Global:WXSync.Progress.ContainsKey($k) -and $Global:WXSync.Progress[$k].State -in 'queued', 'run') { Set-WXProgressView $pr $Global:WXSync.Progress[$k] }
+            }
+        }
         Update-WXDataView $s
     }
 }
@@ -3025,6 +3164,17 @@ $UI.Tabs.Add_SelectionChanged({
 $Window.Add_ContentRendered({
     try { $UI.TxtSysInfo.Text = Get-WXSystemSummary } catch {}
     Write-WXLog 'WinX iniciado como administrador.' 'OK'
+    $u = $Global:WXUpdateInfo
+    if ($u) {
+        $v = if ($u.Version) { "$($u.Version)".Substring(0, [Math]::Min(7, "$($u.Version)".Length)) } else { '' }
+        switch ($u.Status) {
+            'updated'  { Write-WXLog "WinX se ha actualizado automáticamente a la última versión ($v)." 'OK' }
+            'uptodate' { Write-WXLog "WinX está al día (versión $v)." 'OK' }
+            'offline'  { Write-WXLog "No se pudo comprobar si hay una versión nueva de WinX: $($u.Message)" 'WARN' }
+            'failed'   { Write-WXLog "No se pudo actualizar WinX (se usa la versión actual): $($u.Message)" 'WARN' }
+            'dev'      { Write-WXLog 'Copia local de desarrollo: la actualización automática está desactivada.' 'VERB' }
+        }
+    }
     Write-WXLog "Registros, copias .reg y estado en: $Global:WXDataDir"
     if (-not (Test-WXWinget)) { Write-WXLog 'winget no encontrado: la pestaña Instalar lo necesita (Instalador de aplicación de Microsoft Store).' 'WARN' }
     Update-WXTweakStates
@@ -3145,6 +3295,16 @@ function New-WXStateProblem($Name, $Detail, $Help, $Fix, [string]$Color = '#FBBF
     $b
 }
 
+# SYS.STATUS del menú lateral: nivel y puntuación reales del sistema (las 5 barras = nivel 1-5)
+function Update-WXSysStatus {
+    param([int]$Score, [int]$Level, [string]$LevelName, [string]$Color, [int]$Problems)
+    $UI.SysStatusRun.Text = "● $($LevelName.ToUpper()) · $Score"
+    $UI.SysStatusRun.Foreground = New-WXBrush $Color
+    $UI.SysStatusText.ToolTip = "Estado del sistema: $Score/100 · nivel $Level ($LevelName) · $Problems problema(s). Clic para ver el detalle."
+    for ($i = 0; $i -lt 5; $i++) {
+        $UI.SysStatusBars.Children[$i].Fill = if ($i -lt $Level) { New-WXBrush $Color } else { New-WXBrush '#1622D3EE' }
+    }
+}
 function Show-WXStateScore($s) {
     $col = switch ($s.Level) { 5 { '#4ADE80' } 4 { '#22D3EE' } 3 { '#FBBF24' } 2 { '#FB923C' } default { '#F87171' } }
     $StUI.StScore.Text = "$($s.Score)"
@@ -3155,6 +3315,7 @@ function Show-WXStateScore($s) {
     for ($i = 0; $i -lt 5; $i++) { $StUI.StLevels.Children[$i].Foreground = New-WXBrush $(if ($i + 1 -eq $s.Level) { $col } elseif ($i + 1 -lt $s.Level) { '#5E8AA6' } else { '#24465E' }) }
     $StUI.StHits.Text = "$($s.Achieved) / $($s.Total)"
     $failed = @($s.Milestones | Where-Object { -not $_.Ok })
+    Update-WXSysStatus -Score $s.Score -Level $s.Level -LevelName $s.LevelName -Color $col -Problems ($failed.Count + @($s.Extra).Count)
     $StUI.StProbs.Text = "$($failed.Count + @($s.Extra).Count)"
     $StUI.StProblems.Children.Clear()
     foreach ($m in ($failed | Sort-Object Points -Descending)) {
@@ -3357,10 +3518,12 @@ function Invoke-WXUpdateRow($s, $r) {
             Start-WXJob -Title "Instalar: $($r.Nombre)" -Arguments @{ Id = $r.XId } -Context @{ K = $s.Key } -Action { param($A) Install-WXWindowsUpdates -UpdateIds @($A.Id) } -OnComplete { param($o, $c) Start-WXDataLoad $Script:DataTabs[$c.K]; Start-WXStateScore }
         }
         'Winget' {
+            # Con los mismos reintentos que "Solo programas" y la barra de progreso en su fila
+            if (Get-WXForegroundJob) { Show-WXMsg "Ya hay una tarea en curso ($((Get-WXForegroundJob).Title)). Espera a que termine."; return }
+            Set-WXProgress "Winget|$($r.XId)" -Text 'En cola' -State queued
             Start-WXJob -Title "Actualizar $($r.Nombre)" -Arguments @{ Id = $r.XId } -Context @{ K = $s.Key } -Action {
                 param($A)
-                $code = Invoke-WXNative winget.exe @('upgrade', '--id', $A.Id, '-e', '--silent', '--include-unknown', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
-                if ($code -eq 0) { Write-WXLog "$($A.Id) actualizado." 'OK' } else { Write-WXLog "$($A.Id) terminó con código $(Format-WXExitCode $code)." 'WARN' }
+                Update-WXAllApps -Ids @($A.Id)
             } -OnComplete { param($o, $c) Start-WXDataLoad $Script:DataTabs[$c.K] }
         }
         'OfficialDriver' {
@@ -3399,7 +3562,7 @@ function Invoke-WXUpdateRow($s, $r) {
         default { if ($r.XUrl) { Start-Process $r.XUrl } }
     }
 }
-$tabStUpd = New-WXDataTab -Key 'updates' -Header 'Actualizaciones' -Loader 'Get-WXAllPendingUpdates' -DetailWidth 340 `
+$tabStUpd = New-WXDataTab -Key 'updates' -Header 'Actualizaciones' -Loader 'Get-WXAllPendingUpdates' -DetailWidth 340 -Progress `
     -Intro 'Windows y Defender (Windows Update), programas desactualizados (winget) y controladores. Los controladores se obtienen SIEMPRE del fabricante oficial (NVIDIA, AMD, Intel, ASUS...), nunca de Windows Update. La búsqueda tarda unos segundos.' `
     -Columns @(@{ H = 'Tipo'; B = 'Tipo'; W = '150' }, @{ H = 'Nombre'; B = 'Nombre'; W = '3*'; M = 200 }, @{ H = 'Instalado'; B = 'Actual'; W = '160' }, @{ H = 'Disponible'; B = 'Nueva'; W = '150' }, @{ H = 'Detalle'; B = 'Detalle'; W = '2*'; M = 120 }) `
     -Filters @(
@@ -3435,6 +3598,12 @@ $tabState.Content = $Script:StateInner
 $UI.Tabs.Items.Insert(0, $tabState)
 $UI.Tabs.SelectedIndex = 0
 $Window.Add_ContentRendered({ Start-WXStateScore })
+# SYS.STATUS está dentro de la plantilla del menú lateral: se busca en la plantilla
+[void]$UI.Tabs.ApplyTemplate()
+foreach ($n in 'SysStatusText', 'SysStatusRun', 'SysStatusBars') { $UI[$n] = $UI.Tabs.Template.FindName($n, $UI.Tabs) }
+# Clic en SYS.STATUS: abre Estado del sistema > Resumen
+$UI.SysStatusText.Cursor = 'Hand'
+$UI.SysStatusText.Add_MouseLeftButtonUp({ $UI.Tabs.SelectedItem = $tabState; $Script:StateInner.SelectedItem = $tabStSummary })
 
 # ---------- Asistente de configuración ----------
 . (Join-Path $WXRoot 'ui\Wizard.ps1')

@@ -187,20 +187,16 @@ function Get-WXTopProcesses {
 # ---------------------------------------------------------------------
 function Get-WXSystemScore {
     $ms = New-Object System.Collections.ArrayList
-    $add = { param($id, $name, $pts, [bool]$ok, $detail, $fix, $help) [void]$ms.Add([pscustomobject]@{ Id = $id; Name = $name; Points = $pts; Ok = $ok; Detail = "$detail"; Fix = $fix; Help = $help }) }
+    $msUpd = New-Object System.Collections.ArrayList
+    $target = $ms
+    $add = { param($id, $name, $pts, [bool]$ok, $detail, $fix, $help) [void]$target.Add([pscustomobject]@{ Id = $id; Name = $name; Points = $pts; Ok = $ok; Detail = "$detail"; Fix = $fix; Help = $help }) }
 
-    # 1. Actualizaciones
+    # Lo más lento (Windows Update, winget y controladores) se busca en otro hilo mientras se comprueba todo lo demás
+    $usBatch = Start-WXParallel -Items @('us') -Throttle 1 -Action { param($k) Get-WXUpdateSummary }
+
+    # 1. Actualizaciones (los hitos que dependen de la búsqueda se añaden al final, delante de todo)
     $hf = Get-HotFix -ErrorAction SilentlyContinue | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
     $days = if ($hf) { ((Get-Date) - $hf.InstalledOn).Days } else { 999 }
-    $us = $null; try { $us = Get-WXUpdateSummary } catch {}
-    $winPending = if ($us) { [int]$us.Windows } else { 0 }
-    & $add 'updates' 'Windows al día' 12 ($days -le 40 -and $winPending -eq 0) ($(if ($hf) { "Última actualización hace $days días" } else { 'Sin datos' }) + $(if ($winPending) { " · $winPending pendiente(s)" } else { '' })) 'Updates' 'Las actualizaciones mensuales corrigen fallos de seguridad y de estabilidad.'
-    if ($us) {
-        & $add 'apps' 'Programas actualizados' 8 ($us.Apps -le 2) $(if ($us.Apps) { "$($us.Apps) programa(s) con una versión más nueva" } else { 'Todos los programas al día' }) 'Updates' 'Los programas desactualizados (navegadores, lectores PDF, lanzadores de juegos...) son una vía de entrada habitual de malware.'
-        $drvBad = [int]$us.DriverGeneric + [int]$us.DriverOld + [int]$us.DriverNew
-        $drvTxt = @(if ([int]$us.DriverNew) { "$($us.DriverNew) con versión nueva del fabricante" }; if ([int]$us.DriverGeneric) { "$($us.DriverGeneric) genérico(s) de Microsoft" }; if ([int]$us.DriverOld) { "$($us.DriverOld) antiguo(s)" }) -join ' · '
-        & $add 'drivers' 'Controladores oficiales y al día' 8 ($drvBad -eq 0) $(if ($drvBad) { $drvTxt } else { 'Todos los componentes con el controlador más reciente de su fabricante' }) 'Updates' 'Cada componente (red, Wi-Fi, audio, chipset, gráficos...) debe tener el controlador más reciente de su fabricante, no el genérico de Windows.'
-    }
     $reboot = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
     & $add 'reboot' 'Sin reinicio pendiente' 4 (-not $reboot) $(if ($reboot) { 'Hay actualizaciones esperando a que reinicies' } else { 'Nada pendiente' }) '' 'Las actualizaciones no protegen hasta reiniciar.'
     # 2. Protección
@@ -262,6 +258,20 @@ function Get-WXSystemScore {
     $rpOk = $false
     try { $rp = @(Get-ComputerRestorePoint -ErrorAction Stop); if ($rp.Count) { $last = [Management.ManagementDateTimeConverter]::ToDateTime(($rp | Sort-Object SequenceNumber -Descending | Select-Object -First 1).CreationTime); $rpOk = ((Get-Date) - $last).Days -le 30 } } catch {}
     & $add 'restore' 'Punto de restauración reciente' 4 $rpOk $(if ($rpOk) { 'Hay un punto de restauración de los últimos 30 días' } else { 'Ninguno reciente' }) 'RestorePoint' 'Permite deshacer cambios del sistema si algo sale mal.'
+
+    # Resultado de la búsqueda de actualizaciones (normalmente ya ha terminado)
+    $us = $null; try { $us = @((Receive-WXParallel $usBatch)[0] | Where-Object { $_ -and $_.PSObject.Properties['Apps'] })[0] } catch {}
+    $target = $msUpd
+    $winPending = if ($us) { [int]$us.Windows } else { 0 }
+    & $add 'updates' 'Windows al día' 12 ($days -le 40 -and $winPending -eq 0) ($(if ($hf) { "Última actualización hace $days días" } else { 'Sin datos' }) + $(if ($winPending) { " · $winPending pendiente(s)" } else { '' })) 'Updates' 'Las actualizaciones mensuales corrigen fallos de seguridad y de estabilidad.'
+    if ($us) {
+        & $add 'apps' 'Programas actualizados' 8 ($us.Apps -le 2) $(if ($us.Apps) { "$($us.Apps) programa(s) con una versión más nueva" } else { 'Todos los programas al día' }) 'Updates' 'Los programas desactualizados (navegadores, lectores PDF, lanzadores de juegos...) son una vía de entrada habitual de malware.'
+        $drvBad = [int]$us.DriverGeneric + [int]$us.DriverOld + [int]$us.DriverNew
+        $drvTxt = @(if ([int]$us.DriverNew) { "$($us.DriverNew) con versión nueva del fabricante" }; if ([int]$us.DriverGeneric) { "$($us.DriverGeneric) genérico(s) de Microsoft" }; if ([int]$us.DriverOld) { "$($us.DriverOld) antiguo(s)" }) -join ' · '
+        & $add 'drivers' 'Controladores oficiales y al día' 8 ($drvBad -eq 0) $(if ($drvBad) { $drvTxt } else { 'Todos los componentes con el controlador más reciente de su fabricante' }) 'Updates' 'Cada componente (red, Wi-Fi, audio, chipset, gráficos...) debe tener el controlador más reciente de su fabricante, no el genérico de Windows.'
+    }
+    $ms.InsertRange(0, $msUpd)
+    $target = $ms
 
     $problemNames = @{
         updates = 'Windows sin actualizar'; apps = 'Programas desactualizados'; drivers = 'Controladores por instalar o actualizar'; reboot = 'Reinicio pendiente'

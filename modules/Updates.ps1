@@ -176,15 +176,25 @@ function Get-WXOutdatedApps {
 }
 
 function Get-WXAllPendingUpdates {
-    Write-WXLog 'Buscando actualizaciones de Windows (sistema y Defender)...' 'STEP'
-    $wu = @(); try { $wu = @(Get-WXWindowsUpdatesPending) } catch { Write-WXLog "Windows Update: $($_.Exception.Message)" 'WARN' }
-    Write-WXLog 'Buscando programas desactualizados (winget)...' 'STEP'
-    $apps = @(); try { $apps = @(Get-WXOutdatedApps) } catch { Write-WXLog "winget: $($_.Exception.Message)" 'WARN' }
-    Write-WXLog 'Revisando controladores (oficiales y al día)...' 'STEP'
-    $drv = @(); try { $drv = @(Get-WXDriverAudit) } catch { Write-WXLog "Controladores: $($_.Exception.Message)" 'WARN' }
+    # Las cuatro búsquedas son independientes: van en paralelo y el total es lo que tarde la más lenta
+    Write-WXLog 'Buscando a la vez: Windows Update (sistema y Defender), programas desactualizados (winget) y controladores oficiales...' 'STEP'
+    $t0 = Get-Date
+    $r = Invoke-WXParallel -Items @('wu', 'apps', 'drv', 'plan') -Throttle 4 -Action {
+        param($k)
+        try {
+            switch ($k) {
+                'wu'   { Get-WXWindowsUpdatesPending }
+                'apps' { Get-WXOutdatedApps }
+                'drv'  { Get-WXDriverAudit }
+                'plan' { Get-WXDriverPlan }
+            }
+        } catch { Write-WXLog "$(@{ wu = 'Windows Update'; apps = 'winget'; drv = 'Controladores'; plan = 'Controladores oficiales' }[$k]): $($_.Exception.Message)" 'WARN' }
+    }
+    $wu = @($r[0]); $apps = @($r[1]); $drv = @($r[2]); $plan = @($r[3])
+    Write-WXLog ('Búsqueda completada en {0:N1} s.' -f ((Get-Date) - $t0).TotalSeconds) 'VERB'
     $tools = @()
     try {
-        foreach ($it in @(Get-WXDriverPlan)) {
+        foreach ($it in $plan) {
             $pend = $it.Status -in 'Instalar', 'Actualizar' -and $it.Selected
             $tools += [pscustomobject][ordered]@{
                 Tipo = 'Controlador oficial'; Nombre = "$($it.Vendor) · $($it.Category): $($it.Name)"; Actual = $it.Installed; Nueva = $(if ($it.Available) { $it.Available } else { $it.Status })
@@ -232,8 +242,10 @@ function Install-WXWindowsUpdates {
     $todo = @(@($res.Updates) | Where-Object { [int]$_.Type -ne 2 -and (-not $UpdateIds -or $UpdateIds -contains "$($_.Identity.UpdateID)") })
     if (-not $todo.Count) { Write-WXLog 'Windows Update: no hay nada pendiente.' 'OK'; return }
     $reboot = $false; $ok = 0; $n = 0
+    foreach ($u in $todo) { Set-WXProgress "WU|$($u.Identity.UpdateID)" -Text 'En cola' -State queued }
     foreach ($u in $todo) {
         $n++
+        $key = "WU|$($u.Identity.UpdateID)"
         Write-WXLog "[$n/$($todo.Count)] $($u.Title)" 'STEP'
         try {
             if (-not $u.EulaAccepted) { $u.AcceptEula() }
@@ -241,16 +253,19 @@ function Install-WXWindowsUpdates {
             [void]$coll.Add($u)
             if (-not $u.IsDownloaded) {
                 Write-WXLog '   Descargando...'
+                Set-WXProgress $key -Text 'Descargando...'
                 $dl = $s.CreateUpdateDownloader(); $dl.Updates = $coll
                 $dr = $dl.Download()
-                if ([int]$dr.ResultCode -notin 2, 3) { Write-WXLog "   No se pudo descargar (código $($dr.ResultCode))." 'WARN'; continue }
+                if ([int]$dr.ResultCode -notin 2, 3) { Write-WXLog "   No se pudo descargar (código $($dr.ResultCode))." 'WARN'; Set-WXProgress $key 100 'Error al descargar' -State fail; continue }
             }
             Write-WXLog '   Instalando...'
+            Set-WXProgress $key -Text 'Instalando...'
             $in = $s.CreateUpdateInstaller(); $in.Updates = $coll
             $ir = $in.Install()
-            if ([int]$ir.ResultCode -in 2, 3) { Write-WXLog '   Instalada.' 'OK'; $ok++ } else { Write-WXLog "   Falló (código $($ir.ResultCode), 0x$('{0:X8}' -f $ir.HResult))." 'WARN' }
+            if ([int]$ir.ResultCode -in 2, 3) { Write-WXLog '   Instalada.' 'OK'; $ok++; Set-WXProgress $key 100 $(if ($ir.RebootRequired) { 'Instalada · reiniciar' } else { 'Instalada' }) -State ok }
+            else { Write-WXLog "   Falló (código $($ir.ResultCode), 0x$('{0:X8}' -f $ir.HResult))." 'WARN'; Set-WXProgress $key 100 'Error' -State fail }
             if ($ir.RebootRequired) { $reboot = $true }
-        } catch { Write-WXLog "   Error: $($_.Exception.Message)" 'ERROR' }
+        } catch { Write-WXLog "   Error: $($_.Exception.Message)" 'ERROR'; Set-WXProgress $key 100 'Error' -State fail }
     }
     Write-WXLog "Windows Update: $ok de $($todo.Count) instaladas." 'OK'
     if ($reboot) { Write-WXLog 'REINICIA el equipo para terminar de instalar las actualizaciones.' 'WARN' }

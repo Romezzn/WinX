@@ -5,7 +5,9 @@
 
     1. Descarga la ultima version de WinX de github.com/Romezzn/WinX (.zip de la rama main).
     2. La instala en tu carpeta de usuario (%LOCALAPPDATA%\WinX\app), sin necesitar
-       permisos de administrador, sustituyendo la version anterior.
+       permisos de administrador, sustituyendo la version anterior (se conserva local\).
+       Guarda el commit instalado en version.txt: al arrancar, WinX lo compara con GitHub
+       y se actualiza solo cuando hay una version nueva.
     3. Crea el acceso directo "WinX" en tu escritorio.
     4. Abre WinX.ps1 como archivo; WinX pide los permisos de administrador por si mismo.
 
@@ -28,16 +30,25 @@ $WinXBranch = 'main'
         New-Item -ItemType Directory -Path $tmp -Force | Out-Null
         $zip = Join-Path $tmp 'winx.zip'
         Write-Host "Descargando WinX desde github.com/$WinXRepo ..." -ForegroundColor Cyan
-        Invoke-WebRequest -Uri "https://github.com/$WinXRepo/archive/refs/heads/$WinXBranch.zip" -OutFile $zip -UseBasicParsing
+        # Commit exacto de la rama: se descarga ese y se anota para la actualizacion automatica
+        $sha = $null
+        try {
+            $sha = "$(Invoke-RestMethod -Uri "https://api.github.com/repos/$WinXRepo/commits/$WinXBranch" -Headers @{ Accept = 'application/vnd.github.sha'; 'User-Agent' = 'WinX-installer' } -TimeoutSec 15 -UseBasicParsing)".Trim()
+        } catch {}
+        if ($sha -notmatch '^[0-9a-f]{40}$') { $sha = $null }
+        $ref = if ($sha) { $sha } else { "refs/heads/$WinXBranch" }
+        Invoke-WebRequest -Uri "https://github.com/$WinXRepo/archive/$ref.zip" -OutFile $zip -UseBasicParsing
         Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
         $src = Get-ChildItem -LiteralPath $tmp -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'WinX.ps1') } | Select-Object -First 1
         if (-not $src) { throw 'El paquete descargado no contiene WinX.ps1.' }
 
-        # Sustituir la version anterior (solo la carpeta app)
-        if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force }
-        New-Item -ItemType Directory -Path $root -Force | Out-Null
-        Move-Item -LiteralPath $src.FullName -Destination $app
+        # Sustituir la version anterior (solo la carpeta app; local\ con tus botones se conserva)
+        New-Item -ItemType Directory -Path $app -Force | Out-Null
+        $null = robocopy $src.FullName $app /MIR /XD local /R:2 /W:1 /NFL /NDL /NJH /NJS /NP
+        if ($LASTEXITCODE -ge 8) { throw "No se pudieron copiar los archivos (robocopy $LASTEXITCODE)." }
         Get-ChildItem -LiteralPath $app -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
+        # Sin commit conocido se anota 'desconocida': WinX se actualizara en el primer arranque
+        Set-Content -LiteralPath (Join-Path $app 'version.txt') -Value $(if ($sha) { $sha } else { 'desconocida' }) -Encoding ASCII
         Write-Host "WinX instalado en $app" -ForegroundColor Green
 
         $ps1 = Join-Path $app 'WinX.ps1'

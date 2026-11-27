@@ -39,12 +39,15 @@ function Invoke-WXNpm {
 
 function Install-WXApp {
     param([Parameter(Mandatory)][string]$Id)
-    if ($Id -like 'npm:*') { Invoke-WXNpm $Id.Substring(4) 'install'; return }
+    $key = "App|$Id"   # barra de progreso de esta app en la pestaña Instalar
+    if ($Id -like 'npm:*') { Set-WXProgress $key -Text 'Instalando con npm...'; Invoke-WXNpm $Id.Substring(4) 'install'; Set-WXProgress $key 100 'Hecho' -State ok; return }
     # "msstore:ID" -> Microsoft Store a través de winget
     $src = 'winget'
     if ($Id -like 'msstore:*') { $src = 'msstore'; $Id = $Id.Substring(8) }
     $code = Invoke-WXNative winget.exe @('install', '--id', $Id, '-e', '--source', $src, '--silent',
-        '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+        '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity') -ProgressKey $key
+    $okCodes = 0, -1978335189, -1978335135
+    Set-WXProgress $key 100 $(if ($code -in $okCodes) { 'Instalado' } else { "Error $(Format-WXExitCode $code)" }) -State $(if ($code -in $okCodes) { 'ok' } else { 'fail' })
     switch ($code) {
         0           { Write-WXLog "$Id instalado." 'OK' }
         -1978335189 { Write-WXLog "$Id ya está instalado y actualizado." 'OK' }   # 0x8A15002B
@@ -85,29 +88,33 @@ function Update-WXAllApps {
     if (-not $list.Count) { Write-WXLog 'Todos los programas están al día.' 'OK'; return }
     Write-WXLog "$($list.Count) programa(s) por actualizar. Se actualizan uno a uno: si alguno falla, el resto sigue." 'STEP'
     $ok = @(); $fail = @(); $i = 0
+    foreach ($p in $list) { Set-WXProgress "Winget|$($p.XId)" -Text 'En cola' -State queued }
     foreach ($p in $list) {
         $i++
+        $key = "Winget|$($p.XId)"
+        Set-WXProgress $key -Text 'Preparando...'
         Write-WXLog ("[{0}/{1}] {2}  {3} → {4}" -f $i, $list.Count, $p.Nombre, $p.Actual, $p.Nueva) 'STEP'
         $base = @('upgrade', '--id', $p.XId, '-e', '--silent', '--include-unknown', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
-        $code = Invoke-WXNative winget.exe $base
+        $code = Invoke-WXNative winget.exe $base -ProgressKey $key
         if ($code -eq -1978335137) {
             # 0x8A15005F: el instalador exige indicar la carpeta -> se usa la actual
             $loc = Get-WXInstallLocation $p.Nombre
-            if ($loc) { Write-WXLog "   El instalador pide la carpeta de instalación: se usa la actual ($loc)." 'INFO'; $code = Invoke-WXNative winget.exe ($base + @('--location', $loc)) }
+            if ($loc) { Write-WXLog "   El instalador pide la carpeta de instalación: se usa la actual ($loc)." 'INFO'; $code = Invoke-WXNative winget.exe ($base + @('--location', $loc)) -ProgressKey $key }
         }
         if ($code -eq -1978335212) {
             # 0x8A150014: aparece en la lista pero "no encontrado" -> se indica el origen winget explícitamente
             Write-WXLog '   winget no lo localiza por Id: se reintenta indicando el origen winget.' 'INFO'
-            $code = Invoke-WXNative winget.exe ($base + @('--source', 'winget'))
+            $code = Invoke-WXNative winget.exe ($base + @('--source', 'winget')) -ProgressKey $key
         }
         if ($code -eq -1978335090) {
             # 0x8A15008E: la versión nueva usa otra tecnología de instalación -> desinstalar e instalar la nueva
             Write-WXLog "   La versión nueva usa otro tipo de instalador: se desinstala la actual y se instala la $($p.Nueva)." 'INFO'
-            $u = Invoke-WXNative winget.exe @('uninstall', '--id', $p.XId, '-e', '--silent', '--accept-source-agreements', '--disable-interactivity')
-            if ($u -eq 0) { $code = Invoke-WXNative winget.exe @('install', '--id', $p.XId, '-e', '--source', 'winget', '--silent', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity') }
+            $u = Invoke-WXNative winget.exe @('uninstall', '--id', $p.XId, '-e', '--silent', '--accept-source-agreements', '--disable-interactivity') -ProgressKey $key
+            if ($u -eq 0) { $code = Invoke-WXNative winget.exe @('install', '--id', $p.XId, '-e', '--source', 'winget', '--silent', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity') -ProgressKey $key }
             else { Write-WXLog "   No se pudo desinstalar la versión actual (código $(Format-WXExitCode $u)): se deja como estaba." 'WARN' }
         }
         Repair-WXExplorer
+        if ($code -in 0, -1978335189) { Set-WXProgress $key 100 'Actualizado' -State ok } else { Set-WXProgress $key 100 "Error $(Format-WXExitCode $code)" -State fail }
         switch ($code) {
             0           { Write-WXLog "   $($p.Nombre) actualizado a $($p.Nueva)." 'OK'; $ok += $p.Nombre }
             -1978335189 { Write-WXLog "   $($p.Nombre): no hay una actualización aplicable a esta instalación." 'OK'; $ok += $p.Nombre }
